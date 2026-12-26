@@ -1473,8 +1473,9 @@ f16_vdot2_gfx103_kernel(const uint16_t* __restrict__ X, const uint16_t* __restri
     constexpr int RM = (BM == 128) ? 8 : 4;
     constexpr int RN = (BN == 128) ? 8 : 4;
 
-    __shared__ __align__(16) uint32_t sa[16][SA_STR];
-    __shared__ __align__(16) uint32_t sw[16][SW_STR];
+    constexpr int DBUF = (BM * 16 * 4 * 2 + BN * 16 * 4 * 2 <= 49152) ? 2 : 1;
+    __shared__ __align__(16) uint32_t sa[DBUF][16][SA_STR];
+    __shared__ __align__(16) uint32_t sw[DBUF][16][SW_STR];
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
@@ -1532,24 +1533,24 @@ f16_vdot2_gfx103_kernel(const uint16_t* __restrict__ X, const uint16_t* __restri
             vw[p] = ok ? *reinterpret_cast<const uint4*>(W + (n0 + r) * K + k0 + load_c) : make_uint4(0u, 0u, 0u, 0u);
         }
     };
-    auto store_a = [&](const uint4 vx[MA_PASS]) {
+    auto store_a = [&](int st, const uint4 vx[MA_PASS]) {
 #pragma unroll
         for (int p = 0; p < MA_PASS; ++p) {
             const int r = load_r + p * ROW_STEP;
-            sa[base_k + 0][r] = vx[p].x;
-            sa[base_k + 1][r] = vx[p].y;
-            sa[base_k + 2][r] = vx[p].z;
-            sa[base_k + 3][r] = vx[p].w;
+            sa[st][base_k + 0][r] = vx[p].x;
+            sa[st][base_k + 1][r] = vx[p].y;
+            sa[st][base_k + 2][r] = vx[p].z;
+            sa[st][base_k + 3][r] = vx[p].w;
         }
     };
-    auto store_w = [&](const uint4 vw[NB_PASS]) {
+    auto store_w = [&](int st, const uint4 vw[NB_PASS]) {
 #pragma unroll
         for (int p = 0; p < NB_PASS; ++p) {
             const int r = load_r + p * ROW_STEP;
-            sw[base_k + 0][r] = vw[p].x;
-            sw[base_k + 1][r] = vw[p].y;
-            sw[base_k + 2][r] = vw[p].z;
-            sw[base_k + 3][r] = vw[p].w;
+            sw[st][base_k + 0][r] = vw[p].x;
+            sw[st][base_k + 1][r] = vw[p].y;
+            sw[st][base_k + 2][r] = vw[p].z;
+            sw[st][base_k + 3][r] = vw[p].w;
         }
     };
 
@@ -1557,13 +1558,16 @@ f16_vdot2_gfx103_kernel(const uint16_t* __restrict__ X, const uint16_t* __restri
         uint4 vx[MA_PASS], vw[NB_PASS];
         load_a(0, vx);
         load_w(0, vw);
-        store_a(vx);
-        store_w(vw);
+        store_a(0, vx);
+        store_w(0, vw);
         __syncthreads();
 
+        int st = 0;
 #pragma unroll 1
         for (int64_t k0 = 0; k0 < K; k0 += 32) {
             const bool has_nxt = (k0 + 32 < K);
+            const int cur = st;
+            const int nxt = (DBUF == 2) ? (st ^ 1) : 0;
             if (has_nxt) {
                 load_a(k0 + 32, vx);
                 load_w(k0 + 32, vw);
@@ -1571,29 +1575,38 @@ f16_vdot2_gfx103_kernel(const uint16_t* __restrict__ X, const uint16_t* __restri
 #pragma unroll 2
             for (int kp = 0; kp < 16; ++kp) {
                 v2f16 va[RM], vb[RN];
-                uint4 a_u0 = *reinterpret_cast<const uint4*>(&sa[kp][m_base0]);
+                uint4 a_u0 = *reinterpret_cast<const uint4*>(&sa[cur][kp][m_base0]);
                 __builtin_memcpy(&va[0], &a_u0, 16);
                 if constexpr (RM == 8) {
-                    uint4 a_u1 = *reinterpret_cast<const uint4*>(&sa[kp][m_base1]);
+                    uint4 a_u1 = *reinterpret_cast<const uint4*>(&sa[cur][kp][m_base1]);
                     __builtin_memcpy(&va[4], &a_u1, 16);
                 }
-                uint4 b_u0 = *reinterpret_cast<const uint4*>(&sw[kp][n_base0]);
+                uint4 b_u0 = *reinterpret_cast<const uint4*>(&sw[cur][kp][n_base0]);
                 __builtin_memcpy(&vb[0], &b_u0, 16);
                 if constexpr (RN == 8) {
-                    uint4 b_u1 = *reinterpret_cast<const uint4*>(&sw[kp][n_base1]);
+                    uint4 b_u1 = *reinterpret_cast<const uint4*>(&sw[cur][kp][n_base1]);
                     __builtin_memcpy(&vb[4], &b_u1, 16);
                 }
+                float a0[RM], a1[RM];
 #pragma unroll
-                for (int i = 0; i < RM; ++i)
+                for (int i = 0; i < RM; ++i) { a0[i] = (float)va[i][0]; a1[i] = (float)va[i][1]; }
 #pragma unroll
-                    for (int j = 0; j < RN; ++j)
-                        { float a0 = (float)va[i][0], b0 = (float)vb[j][0], a1 = (float)va[i][1], b1 = (float)vb[j][1]; asm("v_fma_f32 %0, %1, %2, %0" : "+v"(acc[i][j]) : "v"(a0), "v"(b0)); asm("v_fma_f32 %0, %1, %2, %0" : "+v"(acc[i][j]) : "v"(a1), "v"(b1)); }
+                for (int j = 0; j < RN; ++j) {
+                    const float b0 = (float)vb[j][0];
+                    const float b1 = (float)vb[j][1];
+#pragma unroll
+                    for (int i = 0; i < RM; ++i) {
+                        asm("v_fma_f32 %0, %1, %2, %0" : "+v"(acc[i][j]) : "v"(a0[i]), "v"(b0));
+                        asm("v_fma_f32 %0, %1, %2, %0" : "+v"(acc[i][j]) : "v"(a1[i]), "v"(b1));
+                    }
+                }
             }
             if (has_nxt) {
+                if constexpr (DBUF == 1) __syncthreads();
+                store_a(nxt, vx);
+                store_w(nxt, vw);
                 __syncthreads();
-                store_a(vx);
-                store_w(vw);
-                __syncthreads();
+                st = nxt;
             }
         }
     }
@@ -1645,8 +1658,9 @@ f16_vdot2_gfx103_grouped_kernel(F16GroupDevArgs args, int N, int K) {
     constexpr int RM = (BM == 128) ? 8 : 4;
     constexpr int RN = (BN == 128) ? 8 : 4;
 
-    __shared__ __align__(16) uint32_t sa[16][SA_STR];
-    __shared__ __align__(16) uint32_t sw[16][SW_STR];
+    constexpr int DBUF = (BM * 16 * 4 * 2 + BN * 16 * 4 * 2 <= 49152) ? 2 : 1;
+    __shared__ __align__(16) uint32_t sa[DBUF][16][SA_STR];
+    __shared__ __align__(16) uint32_t sw[DBUF][16][SW_STR];
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
@@ -1714,24 +1728,24 @@ f16_vdot2_gfx103_grouped_kernel(F16GroupDevArgs args, int N, int K) {
             vw[p] = ok ? *reinterpret_cast<const uint4*>(W + (n0 + r) * K + k0 + load_c) : make_uint4(0u, 0u, 0u, 0u);
         }
     };
-    auto store_a = [&](const uint4 vx[MA_PASS]) {
+    auto store_a = [&](int st, const uint4 vx[MA_PASS]) {
 #pragma unroll
         for (int p = 0; p < MA_PASS; ++p) {
             const int r = load_r + p * ROW_STEP;
-            sa[base_k + 0][r] = vx[p].x;
-            sa[base_k + 1][r] = vx[p].y;
-            sa[base_k + 2][r] = vx[p].z;
-            sa[base_k + 3][r] = vx[p].w;
+            sa[st][base_k + 0][r] = vx[p].x;
+            sa[st][base_k + 1][r] = vx[p].y;
+            sa[st][base_k + 2][r] = vx[p].z;
+            sa[st][base_k + 3][r] = vx[p].w;
         }
     };
-    auto store_w = [&](const uint4 vw[NB_PASS]) {
+    auto store_w = [&](int st, const uint4 vw[NB_PASS]) {
 #pragma unroll
         for (int p = 0; p < NB_PASS; ++p) {
             const int r = load_r + p * ROW_STEP;
-            sw[base_k + 0][r] = vw[p].x;
-            sw[base_k + 1][r] = vw[p].y;
-            sw[base_k + 2][r] = vw[p].z;
-            sw[base_k + 3][r] = vw[p].w;
+            sw[st][base_k + 0][r] = vw[p].x;
+            sw[st][base_k + 1][r] = vw[p].y;
+            sw[st][base_k + 2][r] = vw[p].z;
+            sw[st][base_k + 3][r] = vw[p].w;
         }
     };
 
@@ -1739,13 +1753,16 @@ f16_vdot2_gfx103_grouped_kernel(F16GroupDevArgs args, int N, int K) {
         uint4 vx[MA_PASS], vw[NB_PASS];
         load_a(0, vx);
         load_w(0, vw);
-        store_a(vx);
-        store_w(vw);
+        store_a(0, vx);
+        store_w(0, vw);
         __syncthreads();
 
+        int st = 0;
 #pragma unroll 1
         for (int k0 = 0; k0 < K; k0 += 32) {
             const bool has_nxt = (k0 + 32 < K);
+            const int cur = st;
+            const int nxt = (DBUF == 2) ? (st ^ 1) : 0;
             if (has_nxt) {
                 load_a(k0 + 32, vx);
                 load_w(k0 + 32, vw);
@@ -1753,29 +1770,38 @@ f16_vdot2_gfx103_grouped_kernel(F16GroupDevArgs args, int N, int K) {
 #pragma unroll 2
             for (int kp = 0; kp < 16; ++kp) {
                 v2f16 va[RM], vb[RN];
-                uint4 a_u0 = *reinterpret_cast<const uint4*>(&sa[kp][m_base0]);
+                uint4 a_u0 = *reinterpret_cast<const uint4*>(&sa[cur][kp][m_base0]);
                 __builtin_memcpy(&va[0], &a_u0, 16);
                 if constexpr (RM == 8) {
-                    uint4 a_u1 = *reinterpret_cast<const uint4*>(&sa[kp][m_base1]);
+                    uint4 a_u1 = *reinterpret_cast<const uint4*>(&sa[cur][kp][m_base1]);
                     __builtin_memcpy(&va[4], &a_u1, 16);
                 }
-                uint4 b_u0 = *reinterpret_cast<const uint4*>(&sw[kp][n_base0]);
+                uint4 b_u0 = *reinterpret_cast<const uint4*>(&sw[cur][kp][n_base0]);
                 __builtin_memcpy(&vb[0], &b_u0, 16);
                 if constexpr (RN == 8) {
-                    uint4 b_u1 = *reinterpret_cast<const uint4*>(&sw[kp][n_base1]);
+                    uint4 b_u1 = *reinterpret_cast<const uint4*>(&sw[cur][kp][n_base1]);
                     __builtin_memcpy(&vb[4], &b_u1, 16);
                 }
+                float a0[RM], a1[RM];
 #pragma unroll
-                for (int i = 0; i < RM; ++i)
+                for (int i = 0; i < RM; ++i) { a0[i] = (float)va[i][0]; a1[i] = (float)va[i][1]; }
 #pragma unroll
-                    for (int j = 0; j < RN; ++j)
-                        { float a0 = (float)va[i][0], b0 = (float)vb[j][0], a1 = (float)va[i][1], b1 = (float)vb[j][1]; asm("v_fma_f32 %0, %1, %2, %0" : "+v"(acc[i][j]) : "v"(a0), "v"(b0)); asm("v_fma_f32 %0, %1, %2, %0" : "+v"(acc[i][j]) : "v"(a1), "v"(b1)); }
+                for (int j = 0; j < RN; ++j) {
+                    const float b0 = (float)vb[j][0];
+                    const float b1 = (float)vb[j][1];
+#pragma unroll
+                    for (int i = 0; i < RM; ++i) {
+                        asm("v_fma_f32 %0, %1, %2, %0" : "+v"(acc[i][j]) : "v"(a0[i]), "v"(b0));
+                        asm("v_fma_f32 %0, %1, %2, %0" : "+v"(acc[i][j]) : "v"(a1[i]), "v"(b1));
+                    }
+                }
             }
             if (has_nxt) {
+                if constexpr (DBUF == 1) __syncthreads();
+                store_a(nxt, vx);
+                store_w(nxt, vw);
                 __syncthreads();
-                store_a(vx);
-                store_w(vw);
-                __syncthreads();
+                st = nxt;
             }
         }
     }
