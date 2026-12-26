@@ -505,6 +505,58 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #endif
 }
+#if defined(BASALT_HIP_GFX103)
+__device__ __forceinline__ void mma16816_pair_gfx103(float (&dh)[4], float (&dl)[4], const uint32_t (&a)[4],
+                                                     uint32_t bh0, uint32_t bh1, uint32_t bl0, uint32_t bl1) {
+    const int lane = static_cast<int>(__lane_id());
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int n0 = (2 * t) * 4;
+    const int n1 = (2 * t + 1) * 4;
+    using v2f16 = _Float16 __attribute__((ext_vector_type(2)));
+    auto dot2 = [](uint32_t ua, uint32_t ub, float acc) -> float {
+        v2f16 va2, vb2;
+        __builtin_memcpy(&va2, &ua, 4);
+        __builtin_memcpy(&vb2, &ub, 4);
+        return __builtin_amdgcn_fdot2(va2, vb2, acc, false);
+    };
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const uint32_t ua0 = __shfl(a[0], g * 4 + s, 32);
+        const uint32_t ua1 = __shfl(a[1], g * 4 + s, 32);
+        const uint32_t uh0 = __shfl(bh0, n0 + s, 32);
+        const uint32_t uh1 = __shfl(bh0, n1 + s, 32);
+        const uint32_t ul0 = __shfl(bl0, n0 + s, 32);
+        const uint32_t ul1 = __shfl(bl0, n1 + s, 32);
+        dh[0] = dot2(ua0, uh0, dh[0]);
+        dh[1] = dot2(ua0, uh1, dh[1]);
+        dh[2] = dot2(ua1, uh0, dh[2]);
+        dh[3] = dot2(ua1, uh1, dh[3]);
+        dl[0] = dot2(ua0, ul0, dl[0]);
+        dl[1] = dot2(ua0, ul1, dl[1]);
+        dl[2] = dot2(ua1, ul0, dl[2]);
+        dl[3] = dot2(ua1, ul1, dl[3]);
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const uint32_t ua2 = __shfl(a[2], g * 4 + s, 32);
+        const uint32_t ua3 = __shfl(a[3], g * 4 + s, 32);
+        const uint32_t uh0 = __shfl(bh1, n0 + s, 32);
+        const uint32_t uh1 = __shfl(bh1, n1 + s, 32);
+        const uint32_t ul0 = __shfl(bl1, n0 + s, 32);
+        const uint32_t ul1 = __shfl(bl1, n1 + s, 32);
+        dh[0] = dot2(ua2, uh0, dh[0]);
+        dh[1] = dot2(ua2, uh1, dh[1]);
+        dh[2] = dot2(ua3, uh0, dh[2]);
+        dh[3] = dot2(ua3, uh1, dh[3]);
+        dl[0] = dot2(ua2, ul0, dl[0]);
+        dl[1] = dot2(ua2, ul1, dl[1]);
+        dl[2] = dot2(ua3, ul0, dl[2]);
+        dl[3] = dot2(ua3, ul1, dl[3]);
+    }
+}
+#endif
+
 
 // One tile's A fragment from lane l's eight states.  mul1: lane l's eight steps are outputs l / 4 (steps 0..3) and
 // l / 4 + 8 (steps 4..7) against inputs 2 (l % 4) + {0, 1, 8, 9}, the fragment's rows g, g + 8 and columns 2 t,
@@ -1251,18 +1303,35 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
         for (int half = 0; half < 2; ++half) {
             const uint32_t* __restrict__ th = tb + (size_t) (4 * half) * (size_t) n;
 #if defined(BASALT_HIP_GFX103)
-#pragma unroll 1
-            for (int i = 0; i < 4; ++i) {
-                uint32_t w[LW::NW];
+            uint32_t w_cur[LW::NW];
 #pragma unroll
-                for (int j = 0; j < LW::NW; ++j) w[j] = __ldg(th + (size_t) i * (size_t) n + lw.idx[j]);
-                const uint2 hi = __ldg(xh + 32 * b + 16 * half + 4 * i);
-                uint2 lo{};
-                if constexpr (!NARROW) lo = __ldg(xl + 32 * b + 16 * half + 4 * i);
+            for (int j = 0; j < LW::NW; ++j) w_cur[j] = __ldg(th + lw.idx[j]);
+            uint2 hi_cur = __ldg(xh + 32 * b + 16 * half);
+            uint2 lo_cur{};
+            if constexpr (!NARROW) lo_cur = __ldg(xl + 32 * b + 16 * half);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                uint32_t w_nxt[LW::NW];
+                uint2 hi_nxt{}, lo_nxt{};
+                if (i < 3) {
+#pragma unroll
+                    for (int j = 0; j < LW::NW; ++j) w_nxt[j] = __ldg(th + (size_t) (i + 1) * (size_t) n + lw.idx[j]);
+                    hi_nxt = __ldg(xh + 32 * b + 16 * half + 4 * (i + 1));
+                    if constexpr (!NARROW) lo_nxt = __ldg(xl + 32 * b + 16 * half + 4 * (i + 1));
+                }
                 uint32_t a[4];
-                lw.frag(w, mult, mask0, mask1, a);
-                mma16816(dh, a, hi.x, hi.y);
-                if constexpr (!NARROW) mma16816(dl, a, lo.x, lo.y);
+                lw.frag(w_cur, mult, mask0, mask1, a);
+                if constexpr (!NARROW) {
+                    mma16816_pair_gfx103(dh, dl, a, hi_cur.x, hi_cur.y, lo_cur.x, lo_cur.y);
+                } else {
+                    mma16816(dh, a, hi_cur.x, hi_cur.y);
+                }
+                if (i < 3) {
+#pragma unroll
+                    for (int j = 0; j < LW::NW; ++j) w_cur[j] = w_nxt[j];
+                    hi_cur = hi_nxt;
+                    if constexpr (!NARROW) lo_cur = lo_nxt;
+                }
             }
 #else
             uint32_t w[4][LW::NW];
