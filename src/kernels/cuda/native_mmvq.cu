@@ -3102,7 +3102,11 @@ __device__ __forceinline__ uint4 i8_stream16(const void* p) {
 // with native_swiglu_quantize_q8_1_kernel's arithmetic (a warp a block), so its q8_1 has that kernel's bits
 template<int NC, bool SW = false>
 // x, gate and up are the launch before's outputs: no __restrict__, so none of their loads moves above pdl_wait
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
 __global__ void __launch_bounds__(128, 4) native_i8row_gemv_kernel(I8Mats m, const Q81Block* x, int n_in, const float* gate,
+#else
+__global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const Q81Block* x, int n_in, const float* gate,
+#endif
                                                                 const float* up) {
     extern __shared__ Q81Block i8row_xs[];
     const int bx = int(blockIdx.x), k = bx < m.end[0] ? 0 : bx < m.end[1] ? 1 : 2;
