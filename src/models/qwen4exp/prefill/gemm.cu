@@ -2923,59 +2923,24 @@ fp8_q_wmma_gfx12_grouped_kernel(Fp8Q128GroupDevArgs args, int N, int K) {
         const int gn = n0 + r;
         const bool x_ok = gr < T;
         const bool w_ok = gn < N;
+        const int swz_b = (r & 7) ^ (seg * 4);
 
-        auto load_x = [&](int kb_i, uint4 xr[4], float& xsv) {
-            if (x_ok) {
-                const uint4* xp = reinterpret_cast<const uint4*>(it.Xq + (size_t) gr * K + kb_i * 128 + seg * 64);
-#pragma unroll
-                for (int u = 0; u < 4; ++u) xr[u] = xp[u];
-                if (seg == 0) xsv = it.Xs[(size_t) gr * nkb + kb_i];
-            } else {
-#pragma unroll
-                for (int u = 0; u < 4; ++u) xr[u] = {0u, 0u, 0u, 0u};
-                xsv = 0.0f;
-            }
-        };
-        auto load_w = [&](int kb_i, uint4 wv[4], float& wsv) {
-            if (w_ok) {
-                const uint4* wp = reinterpret_cast<const uint4*>(it.W + (size_t) gn * K + kb_i * 128 + seg * 64);
-#pragma unroll
-                for (int u = 0; u < 4; ++u) wv[u] = wp[u];
-                if (seg == 0) wsv = it.Ws[(size_t) gn * nkb + kb_i];
-            } else {
-#pragma unroll
-                for (int u = 0; u < 4; ++u) wv[u] = {0u, 0u, 0u, 0u};
-                wsv = 0.0f;
-            }
-        };
-        auto commit = [&](const uint4 xr[4], float xsv, const uint4 wv[4], float wsv) {
-#pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                const int blk = seg * 4 + u;
-                const int swz = (blk ^ (r & 7)) * 16;
-                *reinterpret_cast<uint4*>(&As[r][swz]) = xr[u];
-                *reinterpret_cast<uint4*>(&Bs[r][swz]) = wv[u];
-            }
-            if (seg == 0) {
-                xs[r] = xsv;
-                ws[r] = wsv;
-            }
-        };
+#define FP8G_LOAD_XW_64(kb_i, x0, x1, x2, x3, xsv, w0, w1, w2, w3, wsv)         do {             if (x_ok) {                 const uint4* xp = reinterpret_cast<const uint4*>(it.Xq + (size_t) gr * K + (kb_i) * 128 + seg * 64);                 x0 = xp[0]; x1 = xp[1]; x2 = xp[2]; x3 = xp[3];                 if (seg == 0) xsv = it.Xs[(size_t) gr * nkb + (kb_i)];             } else {                 x0 = {0u, 0u, 0u, 0u}; x1 = {0u, 0u, 0u, 0u}; x2 = {0u, 0u, 0u, 0u}; x3 = {0u, 0u, 0u, 0u};                 xsv = 0.0f;             }             if (w_ok) {                 const uint4* wp = reinterpret_cast<const uint4*>(it.W + (size_t) gn * K + (kb_i) * 128 + seg * 64);                 w0 = wp[0]; w1 = wp[1]; w2 = wp[2]; w3 = wp[3];                 if (seg == 0) wsv = it.Ws[(size_t) gn * nkb + (kb_i)];             } else {                 w0 = {0u, 0u, 0u, 0u}; w1 = {0u, 0u, 0u, 0u}; w2 = {0u, 0u, 0u, 0u}; w3 = {0u, 0u, 0u, 0u};                 wsv = 0.0f;             }         } while (0)
+
+#define FP8G_COMMIT_64(x0, x1, x2, x3, xsv, w0, w1, w2, w3, wsv)         do {             *reinterpret_cast<uint4*>(&As[r][(swz_b ^ 0) * 16]) = x0;             *reinterpret_cast<uint4*>(&Bs[r][(swz_b ^ 0) * 16]) = w0;             *reinterpret_cast<uint4*>(&As[r][(swz_b ^ 1) * 16]) = x1;             *reinterpret_cast<uint4*>(&Bs[r][(swz_b ^ 1) * 16]) = w1;             *reinterpret_cast<uint4*>(&As[r][(swz_b ^ 2) * 16]) = x2;             *reinterpret_cast<uint4*>(&Bs[r][(swz_b ^ 2) * 16]) = w2;             *reinterpret_cast<uint4*>(&As[r][(swz_b ^ 3) * 16]) = x3;             *reinterpret_cast<uint4*>(&Bs[r][(swz_b ^ 3) * 16]) = w3;             if (seg == 0) { xs[r] = xsv; ws[r] = wsv; }         } while (0)
 
         if (nkb > 0) {
-            uint4 xr[4], wv[4];
+            uint4 x0, x1, x2, x3, w0, w1, w2, w3;
             float xsv = 0.0f, wsv = 0.0f;
-            load_x(0, xr, xsv);
-            load_w(0, wv, wsv);
-            commit(xr, xsv, wv, wsv);
+            FP8G_LOAD_XW_64(0, x0, x1, x2, x3, xsv, w0, w1, w2, w3, wsv);
+            FP8G_COMMIT_64(x0, x1, x2, x3, xsv, w0, w1, w2, w3, wsv);
             lds_sync();
 
             for (int kb = 0; kb < nkb; ++kb) {
-                uint4 nxr[4], nwv[4];
+                uint4 nx0, nx1, nx2, nx3, nw0, nw1, nw2, nw3;
                 float nxsv = 0.0f, nwsv = 0.0f;
                 if (kb + 1 < nkb) {
-                    load_x(kb + 1, nxr, nxsv);
-                    load_w(kb + 1, nwv, nwsv);
+                    FP8G_LOAD_XW_64(kb + 1, nx0, nx1, nx2, nx3, nxsv, nw0, nw1, nw2, nw3, nwsv);
                     __builtin_amdgcn_sched_barrier(0);
                 }
 
@@ -3024,112 +2989,102 @@ fp8_q_wmma_gfx12_grouped_kernel(Fp8Q128GroupDevArgs args, int N, int K) {
 
                 if (kb + 1 < nkb) {
                     lds_sync();
-                    commit(nxr, nxsv, nwv, nwsv);
+                    FP8G_COMMIT_64(nx0, nx1, nx2, nx3, nxsv, nw0, nw1, nw2, nw3, nwsv);
                     lds_sync();
                 }
             }
         }
+#undef FP8G_LOAD_XW_64
+#undef FP8G_COMMIT_64
     } else if constexpr (BM == 64) {
-        // 128 threads, 2 threads/row: each thread loads 4 uint4 (64 FP8 bytes)
         const int r = tid >> 1;
         const int seg = tid & 1;
         const int gr = m0 + r;
         const int gn = n0 + tid;
         const bool x_ok = gr < T;
         const bool w_ok = gn < N;
-
-        auto load_x = [&](int kb_i, uint4 xr[4], float& xsv) {
-            if (x_ok) {
-                const uint4* xp = reinterpret_cast<const uint4*>(it.Xq + (size_t) gr * K + kb_i * 128 + seg * 64);
-#pragma unroll
-                for (int u = 0; u < 4; ++u) xr[u] = xp[u];
-                if (seg == 0) xsv = it.Xs[(size_t) gr * nkb + kb_i];
-            } else {
-#pragma unroll
-                for (int u = 0; u < 4; ++u) xr[u] = {0u, 0u, 0u, 0u};
-                xsv = 0.0f;
-            }
-        };
-        auto load_w = [&](int kb_i, uint4 wv[8], float& wsv) {
-            if (w_ok) {
-                const uint4* wp = reinterpret_cast<const uint4*>(it.W + (size_t) gn * K + kb_i * 128);
-#pragma unroll
-                for (int u = 0; u < 8; ++u) wv[u] = wp[u];
-                wsv = it.Ws[(size_t) gn * nkb + kb_i];
-            } else {
-#pragma unroll
-                for (int u = 0; u < 8; ++u) wv[u] = {0u, 0u, 0u, 0u};
-                wsv = 0.0f;
-            }
-        };
-        auto commit = [&](const uint4 xr[4], float xsv, const uint4 wv[8], float wsv) {
-#pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                const int blk = seg * 4 + u;
-                const int swz = (blk ^ (r & 7)) * 16;
-                *reinterpret_cast<uint4*>(&As[r][swz]) = xr[u];
-            }
-            if (seg == 0) xs[r] = xsv;
-#pragma unroll
-            for (int u = 0; u < 8; ++u) {
-                const int swz = (u ^ (tid & 7)) * 16;
-                *reinterpret_cast<uint4*>(&Bs[tid][swz]) = wv[u];
-            }
-            ws[tid] = wsv;
-        };
+        const int swz_b = (r & 7) ^ (seg * 4);
+        const int t7 = tid & 7;
 
         for (int kb = 0; kb < nkb; ++kb) {
             {
-                uint4 xr[4], wv[8];
+                uint4 x0, x1, x2, x3, w0, w1, w2, w3, w4, w5, w6, w7;
                 float xsv = 0.0f, wsv = 0.0f;
-                load_x(kb, xr, xsv);
-                load_w(kb, wv, wsv);
-                commit(xr, xsv, wv, wsv);
+                if (x_ok) {
+                    const uint4* xp = reinterpret_cast<const uint4*>(it.Xq + (size_t) gr * K + kb * 128 + seg * 64);
+                    x0 = xp[0]; x1 = xp[1]; x2 = xp[2]; x3 = xp[3];
+                    if (seg == 0) xsv = it.Xs[(size_t) gr * nkb + kb];
+                } else {
+                    x0 = {0u, 0u, 0u, 0u}; x1 = {0u, 0u, 0u, 0u}; x2 = {0u, 0u, 0u, 0u}; x3 = {0u, 0u, 0u, 0u};
+                }
+                if (w_ok) {
+                    const uint4* wp = reinterpret_cast<const uint4*>(it.W + (size_t) gn * K + kb * 128);
+                    w0 = wp[0]; w1 = wp[1]; w2 = wp[2]; w3 = wp[3];
+                    w4 = wp[4]; w5 = wp[5]; w6 = wp[6]; w7 = wp[7];
+                    wsv = it.Ws[(size_t) gn * nkb + kb];
+                } else {
+                    w0 = {0u, 0u, 0u, 0u}; w1 = {0u, 0u, 0u, 0u}; w2 = {0u, 0u, 0u, 0u}; w3 = {0u, 0u, 0u, 0u};
+                    w4 = {0u, 0u, 0u, 0u}; w5 = {0u, 0u, 0u, 0u}; w6 = {0u, 0u, 0u, 0u}; w7 = {0u, 0u, 0u, 0u};
+                }
+                *reinterpret_cast<uint4*>(&As[r][(swz_b ^ 0) * 16]) = x0;
+                *reinterpret_cast<uint4*>(&As[r][(swz_b ^ 1) * 16]) = x1;
+                *reinterpret_cast<uint4*>(&As[r][(swz_b ^ 2) * 16]) = x2;
+                *reinterpret_cast<uint4*>(&As[r][(swz_b ^ 3) * 16]) = x3;
+                if (seg == 0) xs[r] = xsv;
+                *reinterpret_cast<uint4*>(&Bs[tid][(0 ^ t7) * 16]) = w0;
+                *reinterpret_cast<uint4*>(&Bs[tid][(1 ^ t7) * 16]) = w1;
+                *reinterpret_cast<uint4*>(&Bs[tid][(2 ^ t7) * 16]) = w2;
+                *reinterpret_cast<uint4*>(&Bs[tid][(3 ^ t7) * 16]) = w3;
+                *reinterpret_cast<uint4*>(&Bs[tid][(4 ^ t7) * 16]) = w4;
+                *reinterpret_cast<uint4*>(&Bs[tid][(5 ^ t7) * 16]) = w5;
+                *reinterpret_cast<uint4*>(&Bs[tid][(6 ^ t7) * 16]) = w6;
+                *reinterpret_cast<uint4*>(&Bs[tid][(7 ^ t7) * 16]) = w7;
+                ws[tid] = wsv;
                 lds_sync();
             }
 
-                fp8_g_v8f32 acc_blk[MT][NT];
+            fp8_g_v8f32 acc_blk[MT][NT];
+#pragma unroll
+            for (int mi = 0; mi < MT; ++mi)
+#pragma unroll
+                for (int nj = 0; nj < NT; ++nj)
+                    acc_blk[mi][nj] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+            __builtin_amdgcn_s_setprio(1);
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                fp8_g_v2i32 a[MT], b[NT];
+#pragma unroll
+                for (int mi = 0; mi < MT; ++mi) {
+                    const int ar = m_warp + mi * 16 + l_row;
+                    a[mi] = *reinterpret_cast<const fp8_g_v2i32*>(&As[ar][((u ^ (ar & 7)) * 16) + l_hk]);
+                }
+#pragma unroll
+                for (int nj = 0; nj < NT; ++nj) {
+                    const int br = n_warp + nj * 16 + l_row;
+                    b[nj] = *reinterpret_cast<const fp8_g_v2i32*>(&Bs[br][((u ^ (br & 7)) * 16) + l_hk]);
+                }
 #pragma unroll
                 for (int mi = 0; mi < MT; ++mi)
 #pragma unroll
                     for (int nj = 0; nj < NT; ++nj)
-                        acc_blk[mi][nj] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                        acc_blk[mi][nj] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a[mi], b[nj], acc_blk[mi][nj]);
+            }
+            __builtin_amdgcn_s_setprio(0);
 
-                __builtin_amdgcn_s_setprio(1);
+            float sw[NT];
 #pragma unroll
-                for (int u = 0; u < 8; ++u) {
-                    fp8_g_v2i32 a[MT], b[NT];
+            for (int nj = 0; nj < NT; ++nj) sw[nj] = ws[n_warp + nj * 16 + d_col];
 #pragma unroll
-                    for (int mi = 0; mi < MT; ++mi) {
-                        const int ar = m_warp + mi * 16 + l_row;
-                        a[mi] = *reinterpret_cast<const fp8_g_v2i32*>(&As[ar][((u ^ (ar & 7)) * 16) + l_hk]);
-                    }
+            for (int mi = 0; mi < MT; ++mi) {
 #pragma unroll
-                    for (int nj = 0; nj < NT; ++nj) {
-                        const int br = n_warp + nj * 16 + l_row;
-                        b[nj] = *reinterpret_cast<const fp8_g_v2i32*>(&Bs[br][((u ^ (br & 7)) * 16) + l_hk]);
-                    }
+                for (int i = 0; i < 8; ++i) {
+                    const float sx = xs[m_warp + mi * 16 + d_r0 + i];
 #pragma unroll
-                    for (int mi = 0; mi < MT; ++mi)
-#pragma unroll
-                        for (int nj = 0; nj < NT; ++nj)
-                            acc_blk[mi][nj] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a[mi], b[nj], acc_blk[mi][nj]);
+                    for (int nj = 0; nj < NT; ++nj)
+                        acc_tot[mi][nj][i] = fmaf(acc_blk[mi][nj][i], sx * sw[nj], acc_tot[mi][nj][i]);
                 }
-                __builtin_amdgcn_s_setprio(0);
-
-                float sw[NT];
-#pragma unroll
-                for (int nj = 0; nj < NT; ++nj) sw[nj] = ws[n_warp + nj * 16 + d_col];
-#pragma unroll
-                for (int mi = 0; mi < MT; ++mi) {
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const float sx = xs[m_warp + mi * 16 + d_r0 + i];
-#pragma unroll
-                        for (int nj = 0; nj < NT; ++nj)
-                            acc_tot[mi][nj][i] = fmaf(acc_blk[mi][nj][i], sx * sw[nj], acc_tot[mi][nj][i]);
-                    }
-                }
+            }
 
             if (kb + 1 < nkb) lds_sync();
         }
@@ -3142,53 +3097,25 @@ fp8_q_wmma_gfx12_grouped_kernel(Fp8Q128GroupDevArgs args, int N, int K) {
         const bool x_ok = gr < T;
         const bool w_ok = gn < N;
         const int swz_x = (seg ^ (r & 7)) * 16;
+        const int t7 = tid & 7;
 
-        auto load_x = [&](int kb_i, uint4& xr, float& xsv) {
-            if (x_ok) {
-                xr = *reinterpret_cast<const uint4*>(it.Xq + (size_t) gr * K + kb_i * 128 + seg * 16);
-                if (seg == 0) xsv = it.Xs[(size_t) gr * nkb + kb_i];
-            } else {
-                xr = {0u, 0u, 0u, 0u};
-                xsv = 0.0f;
-            }
-        };
-        auto load_w = [&](int kb_i, uint4 wv[8], float& wsv) {
-            if (w_ok) {
-                const uint4* wp = reinterpret_cast<const uint4*>(it.W + (size_t) gn * K + kb_i * 128);
-#pragma unroll
-                for (int u = 0; u < 8; ++u) wv[u] = wp[u];
-                wsv = it.Ws[(size_t) gn * nkb + kb_i];
-            } else {
-#pragma unroll
-                for (int u = 0; u < 8; ++u) wv[u] = {0u, 0u, 0u, 0u};
-                wsv = 0.0f;
-            }
-        };
-        auto commit = [&](uint4 xr, float xsv, const uint4 wv[8], float wsv) {
-            *reinterpret_cast<uint4*>(&As[r][swz_x]) = xr;
-            if (seg == 0) xs[r] = xsv;
-#pragma unroll
-            for (int u = 0; u < 8; ++u) {
-                const int swz = (u ^ (tid & 7)) * 16;
-                *reinterpret_cast<uint4*>(&Bs[tid][swz]) = wv[u];
-            }
-            ws[tid] = wsv;
-        };
+#define FP8G_LOAD_XW_16(kb_i, xr, xsv, w0, w1, w2, w3, w4, w5, w6, w7, wsv)         do {             if (x_ok) {                 xr = *reinterpret_cast<const uint4*>(it.Xq + (size_t) gr * K + (kb_i) * 128 + seg * 16);                 if (seg == 0) xsv = it.Xs[(size_t) gr * nkb + (kb_i)];             } else {                 xr = {0u, 0u, 0u, 0u};                 xsv = 0.0f;             }             if (w_ok) {                 const uint4* wp = reinterpret_cast<const uint4*>(it.W + (size_t) gn * K + (kb_i) * 128);                 w0 = wp[0]; w1 = wp[1]; w2 = wp[2]; w3 = wp[3];                 w4 = wp[4]; w5 = wp[5]; w6 = wp[6]; w7 = wp[7];                 wsv = it.Ws[(size_t) gn * nkb + (kb_i)];             } else {                 w0 = {0u, 0u, 0u, 0u}; w1 = {0u, 0u, 0u, 0u}; w2 = {0u, 0u, 0u, 0u}; w3 = {0u, 0u, 0u, 0u};                 w4 = {0u, 0u, 0u, 0u}; w5 = {0u, 0u, 0u, 0u}; w6 = {0u, 0u, 0u, 0u}; w7 = {0u, 0u, 0u, 0u};                 wsv = 0.0f;             }         } while (0)
+
+#define FP8G_COMMIT_16(xr, xsv, w0, w1, w2, w3, w4, w5, w6, w7, wsv)         do {             *reinterpret_cast<uint4*>(&As[r][swz_x]) = xr;             if (seg == 0) xs[r] = xsv;             *reinterpret_cast<uint4*>(&Bs[tid][(0 ^ t7) * 16]) = w0;             *reinterpret_cast<uint4*>(&Bs[tid][(1 ^ t7) * 16]) = w1;             *reinterpret_cast<uint4*>(&Bs[tid][(2 ^ t7) * 16]) = w2;             *reinterpret_cast<uint4*>(&Bs[tid][(3 ^ t7) * 16]) = w3;             *reinterpret_cast<uint4*>(&Bs[tid][(4 ^ t7) * 16]) = w4;             *reinterpret_cast<uint4*>(&Bs[tid][(5 ^ t7) * 16]) = w5;             *reinterpret_cast<uint4*>(&Bs[tid][(6 ^ t7) * 16]) = w6;             *reinterpret_cast<uint4*>(&Bs[tid][(7 ^ t7) * 16]) = w7;             ws[tid] = wsv;         } while (0)
 
         if (nkb > 0) {
-            uint4 xr, wv[8];
+            uint4 xr, w0, w1, w2, w3, w4, w5, w6, w7;
             float xsv = 0.0f, wsv = 0.0f;
-            load_x(0, xr, xsv);
-            load_w(0, wv, wsv);
-            commit(xr, xsv, wv, wsv);
+            FP8G_LOAD_XW_16(0, xr, xsv, w0, w1, w2, w3, w4, w5, w6, w7, wsv);
+            FP8G_COMMIT_16(xr, xsv, w0, w1, w2, w3, w4, w5, w6, w7, wsv);
             lds_sync();
 
             for (int kb = 0; kb < nkb; ++kb) {
-                uint4 nxr, nwv[8];
+                uint4 nxr, nw0, nw1, nw2, nw3, nw4, nw5, nw6, nw7;
                 float nxsv = 0.0f, nwsv = 0.0f;
                 if (kb + 1 < nkb) {
-                    load_x(kb + 1, nxr, nxsv);
-                    load_w(kb + 1, nwv, nwsv);
+                    FP8G_LOAD_XW_16(kb + 1, nxr, nxsv, nw0, nw1, nw2, nw3, nw4, nw5, nw6, nw7, nwsv);
+                    __builtin_amdgcn_sched_barrier(0);
                 }
 
                 fp8_g_v8f32 acc_blk[MT][NT];
@@ -3236,14 +3163,16 @@ fp8_q_wmma_gfx12_grouped_kernel(Fp8Q128GroupDevArgs args, int N, int K) {
 
                 if (kb + 1 < nkb) {
                     lds_sync();
-                    commit(nxr, nxsv, nwv, nwsv);
+                    FP8G_COMMIT_16(nxr, nxsv, nw0, nw1, nw2, nw3, nw4, nw5, nw6, nw7, nwsv);
                     lds_sync();
                 }
             }
         }
+#undef FP8G_LOAD_XW_16
+#undef FP8G_COMMIT_16
     }
 
-#pragma unroll
+    #pragma unroll
     for (int mi = 0; mi < MT; ++mi) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
