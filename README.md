@@ -83,6 +83,8 @@ Run the server and open `http://127.0.0.1:8080`:
 ./build/bin/basalt serve models/Qwen4-35B-A3B-STQ-3.000bpw-16GB.caldera --port 8080
 ```
 
+> **RDNA 2 (`gfx1030`, RX 6000) on Linux ROCm:** If weight loading or prompt processing stalls waiting on HIP transfers, launch with `HSA_ENABLE_SDMA=0` (or `GPU_MAX_HW_QUEUES=2`) to avoid a ROCm SDMA ring hang on `gfx1030`.
+
 ### Windows (AMD HIP SDK)
 
 ```powershell
