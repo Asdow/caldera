@@ -2545,6 +2545,7 @@ static int qsa_union_arch() {
     return cached;
 }
 static bool qsa_union_is_gfx12() { return qsa_union_arch() != 0; }
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
 static bool qsa_union_is_gfx103() {
     static int cached = -1;
     if (cached >= 0) return cached != 0;
@@ -2554,6 +2555,7 @@ static bool qsa_union_is_gfx103() {
     cached = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major == 10 && prop.minor == 3) ? 1 : 0;
     return cached != 0;
 }
+#endif
 template <bool Q8>
 static int union_smem_gfx12_bytes() {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
