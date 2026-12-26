@@ -482,8 +482,26 @@ __device__ __forceinline__ void store_i8_tile_128_swz(int8_t (&dst)[128][64], ui
     *reinterpret_cast<uint4*>(&dst[r1][swz16_gfx11(r1, c1 & 3)]) = v1;
 }
 
-__device__ __forceinline__ void load_planes_tile_128_swz(
-    int8_t (&dst)[128][64], const uint8_t* __restrict__ wb, int64_t row_base, int64_t max_rows,
+__device__ __forceinline__ void prefetch_planes_tile_128(
+    uint4& hi4, uint4& lo4, const uint8_t* __restrict__ wb, int64_t row_base, int64_t max_rows,
+    int64_t k0, int64_t w_cols, int tid) {
+    const int lr = tid >> 1;
+    const int hb = tid & 1;
+    const int64_t gr = row_base + lr;
+    const int64_t gk = k0 + hb * 32;
+    if (gr < max_rows && gk < w_cols) {
+        const int b = (int)(gk >> 5);
+        const uint8_t* rowp = wb + gr * basalt::kernels::i8p::kRowBytes;
+        hi4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::hi4_at(b));
+        lo4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::lo4_at(b));
+    } else {
+        hi4 = make_uint4(0, 0, 0, 0);
+        lo4 = make_uint4(0, 0, 0, 0);
+    }
+}
+
+__device__ __forceinline__ void store_planes_tile_128_swz(
+    int8_t (&dst)[128][64], uint4 hi4, uint4 lo4, int64_t row_base, int64_t max_rows,
     int64_t k0, int64_t w_cols, int tid) {
     const int lr = tid >> 1;
     const int hb = tid & 1;
@@ -492,11 +510,9 @@ __device__ __forceinline__ void load_planes_tile_128_swz(
     uint4* out0 = reinterpret_cast<uint4*>(&dst[lr][swz16_gfx11(lr, hb * 2)]);
     uint4* out1 = reinterpret_cast<uint4*>(&dst[lr][swz16_gfx11(lr, hb * 2 + 1)]);
     if (gr < max_rows && gk < w_cols) {
-        const int b = (int)(gk >> 5);
-        const uint8_t* rowp = wb + gr * basalt::kernels::i8p::kRowBytes;
         basalt::kernels::i8p::Block blk;
-        blk.hi4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::hi4_at(b));
-        blk.lo4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::lo4_at(b));
+        blk.hi4 = hi4;
+        blk.lo4 = lo4;
         uint32_t q[8];
         basalt::kernels::i8p::codes(blk, q);
         *out0 = make_uint4(q[0], q[1], q[2], q[3]);
@@ -722,6 +738,8 @@ __global__ __launch_bounds__(256) void i8_gemm_wmma_128x128_kernel(
         } else {
             prefetch_i8_tile_128(pw0, pw1, static_cast<const int8_t*>(w_raw), n0, w_rows, 0, w_cols, tid);
         }
+    } else {
+        prefetch_planes_tile_128(pw0, pw1, static_cast<const uint8_t*>(w_raw), n0, w_rows, 0, w_cols, tid);
     }
 #else
     prefetch_i8_tile_128(pa0, pa1, a, m0, tokens, 0, w_cols, tid);
@@ -736,7 +754,7 @@ __global__ __launch_bounds__(256) void i8_gemm_wmma_128x128_kernel(
         if constexpr (!Planes) {
             store_i8_tile_128_swz(sw, pw0, pw1, tid);
         } else {
-            load_planes_tile_128_swz(sw, static_cast<const uint8_t*>(w_raw), n0, w_rows, k0, w_cols, tid);
+            store_planes_tile_128_swz(sw, pw0, pw1, n0, w_rows, k0, w_cols, tid);
         }
         lds_barrier_gfx11();
 
@@ -753,6 +771,8 @@ __global__ __launch_bounds__(256) void i8_gemm_wmma_128x128_kernel(
                 } else {
                     prefetch_i8_tile_128(pw0, pw1, static_cast<const int8_t*>(w_raw), n0, w_rows, knext, w_cols, tid);
                 }
+            } else {
+                prefetch_planes_tile_128(pw0, pw1, static_cast<const uint8_t*>(w_raw), n0, w_rows, knext, w_cols, tid);
             }
         }
 

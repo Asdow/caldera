@@ -1024,27 +1024,8 @@ __global__ __launch_bounds__(256, 3) void fp8_a8_gemm_wmma_gfx11_128_kernel(
     const int m0 = (first_m + (in_grp % m_in_grp)) * 128;
     const int n0 = (in_grp / m_in_grp) * 128;
 
-    alignas(16) __shared__ _Float16 sa[128][40];
-    alignas(16) __shared__ _Float16 sw[128][40];
-    __shared__ uint16_t s_e4m3_f16[256];
-    s_e4m3_f16[tid] = fp8_e4m3_to_f16_bits(static_cast<uint8_t>(tid));
-    lds_barrier_fp8_gfx11();
-    auto lut_unpack = [&](uint4 v, uint16_t* dst) {
-        const uint32_t wv[4] = {v.x, v.y, v.z, v.w};
-        uint32_t out[8];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint32_t q = wv[i];
-            const uint32_t h0 = s_e4m3_f16[q & 0xFFu];
-            const uint32_t h1 = s_e4m3_f16[(q >> 8) & 0xFFu];
-            const uint32_t h2 = s_e4m3_f16[(q >> 16) & 0xFFu];
-            const uint32_t h3 = s_e4m3_f16[(q >> 24) & 0xFFu];
-            out[2 * i]     = h0 | (h1 << 16);
-            out[2 * i + 1] = h2 | (h3 << 16);
-        }
-        *reinterpret_cast<uint4*>(dst)     = make_uint4(out[0], out[1], out[2], out[3]);
-        *reinterpret_cast<uint4*>(dst + 8) = make_uint4(out[4], out[5], out[6], out[7]);
-    };
+    alignas(16) __shared__ uint16_t sa[128][64];
+    alignas(16) __shared__ uint16_t sw[128][64];
 
     fp8_v8f32 acc[2][4];
 #pragma unroll
@@ -1055,44 +1036,76 @@ __global__ __launch_bounds__(256, 3) void fp8_a8_gemm_wmma_gfx11_128_kernel(
 
     const int l_row = lane & 15;
     const int d_half = lane >> 4;
-    const int load_r = tid >> 1;
-    const int load_c = (tid & 1) * 16;
+    const int r0 = tid >> 2;
+    const int ch0 = tid & 3;
+    const int r1 = (256 + tid) >> 2;
+    const int ch1 = (256 + tid) & 3;
 
-    const int gt = m0 + load_r;
-    const int gr = n0 + load_r;
+    const int gt0 = m0 + r0, gt1 = m0 + r1;
+    const int gr0 = n0 + r0, gr1 = n0 + r1;
     const bool full_m = (m0 + 128 <= tokens);
     const bool full_n = (n0 + 128 <= rows);
-
-    auto load_tile = [&](int k0, uint4& vx, uint4& vw) {
-        const bool k_ok = (k0 + load_c < k);
-        vx = ((full_m || gt < tokens) && k_ok)
-            ? *reinterpret_cast<const uint4*>(x + (int64_t) gt * k + k0 + load_c)
-            : make_uint4(0u, 0u, 0u, 0u);
-        vw = ((full_n || gr < rows) && k_ok)
-            ? *reinterpret_cast<const uint4*>(w + (int64_t) gr * k + k0 + load_c)
-            : make_uint4(0u, 0u, 0u, 0u);
+    auto swz8 = [](int row, int c8) -> int { return (c8 ^ (row & 7)) * 8; };
+    auto unpack_swz = [&](uint4 v, uint16_t (&dst)[128][64], int row, int ch) {
+        const uint32_t wv[4] = {v.x, v.y, v.z, v.w};
+        uint32_t out[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t xv = wv[i];
+            const uint16_t h0 = fp8_e4m3_to_f16_bits(static_cast<uint8_t>(xv & 0xFFu));
+            const uint16_t h1 = fp8_e4m3_to_f16_bits(static_cast<uint8_t>((xv >> 8) & 0xFFu));
+            const uint16_t h2 = fp8_e4m3_to_f16_bits(static_cast<uint8_t>((xv >> 16) & 0xFFu));
+            const uint16_t h3 = fp8_e4m3_to_f16_bits(static_cast<uint8_t>((xv >> 24) & 0xFFu));
+            out[2 * i]     = uint32_t(h0) | (uint32_t(h1) << 16);
+            out[2 * i + 1] = uint32_t(h2) | (uint32_t(h3) << 16);
+        }
+        *reinterpret_cast<uint4*>(&dst[row][swz8(row, 2 * ch)])     = make_uint4(out[0], out[1], out[2], out[3]);
+        *reinterpret_cast<uint4*>(&dst[row][swz8(row, 2 * ch + 1)]) = make_uint4(out[4], out[5], out[6], out[7]);
     };
 
-    uint4 vx, vw;
-    if (k > 0) load_tile(0, vx, vw);
-    for (int k0 = 0; k0 < k; k0 += 32) {
-        lut_unpack(vx, reinterpret_cast<uint16_t*>(&sa[load_r][load_c]));
-        lut_unpack(vw, reinterpret_cast<uint16_t*>(&sw[load_r][load_c]));
+    auto load_tile = [&](int k0, uint4& vx0, uint4& vx1, uint4& vw0, uint4& vw1) {
+        const int kc0 = ch0 * 16, kc1 = ch1 * 16;
+        const bool ok_k0 = (k0 + kc0 < k), ok_k1 = (k0 + kc1 < k);
+        vx0 = ((full_m || gt0 < tokens) && ok_k0) ? *reinterpret_cast<const uint4*>(x + (int64_t) gt0 * k + k0 + kc0) : make_uint4(0u, 0u, 0u, 0u);
+        vx1 = ((full_m || gt1 < tokens) && ok_k1) ? *reinterpret_cast<const uint4*>(x + (int64_t) gt1 * k + k0 + kc1) : make_uint4(0u, 0u, 0u, 0u);
+        vw0 = ((full_n || gr0 < rows)   && ok_k0) ? *reinterpret_cast<const uint4*>(w + (int64_t) gr0 * k + k0 + kc0) : make_uint4(0u, 0u, 0u, 0u);
+        vw1 = ((full_n || gr1 < rows)   && ok_k1) ? *reinterpret_cast<const uint4*>(w + (int64_t) gr1 * k + k0 + kc1) : make_uint4(0u, 0u, 0u, 0u);
+    };
+
+    uint4 vx0, vx1, vw0, vw1;
+    if (k > 0) load_tile(0, vx0, vx1, vw0, vw1);
+    for (int k0 = 0; k0 < k; k0 += 64) {
+        unpack_swz(vx0, sa, r0, ch0);
+        unpack_swz(vx1, sa, r1, ch1);
+        unpack_swz(vw0, sw, r0, ch0);
+        unpack_swz(vw1, sw, r1, ch1);
         lds_barrier_fp8_gfx11();
-        if (k0 + 32 < k) load_tile(k0 + 32, vx, vw);
+        if (k0 + 64 < k) load_tile(k0 + 64, vx0, vx1, vw0, vw1);
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
         __builtin_amdgcn_s_setprio(1);
 #endif
 #pragma unroll
-        for (int ks = 0; ks < 32; ks += 16) {
+        for (int ks = 0; ks < 64; ks += 16) {
+            const int c8 = ks >> 3;
             fp8_v16f16 b[4];
 #pragma unroll
             for (int nj = 0; nj < 4; ++nj) {
-                b[nj] = *reinterpret_cast<const fp8_v16f16*>(&sw[wn * 64 + nj * 16 + l_row][ks]);
+                const int br = wn * 64 + nj * 16 + l_row;
+                uint4 p[2] = {
+                    *reinterpret_cast<const uint4*>(&sw[br][swz8(br, c8)]),
+                    *reinterpret_cast<const uint4*>(&sw[br][swz8(br, c8 + 1)])
+                };
+                __builtin_memcpy(&b[nj], p, 32);
             }
 #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
-                const fp8_v16f16 a_frag = *reinterpret_cast<const fp8_v16f16*>(&sa[wm * 32 + mi * 16 + l_row][ks]);
+                const int ar = wm * 32 + mi * 16 + l_row;
+                uint4 p[2] = {
+                    *reinterpret_cast<const uint4*>(&sa[ar][swz8(ar, c8)]),
+                    *reinterpret_cast<const uint4*>(&sa[ar][swz8(ar, c8 + 1)])
+                };
+                fp8_v16f16 a_frag;
+                __builtin_memcpy(&a_frag, p, 32);
 #pragma unroll
                 for (int nj = 0; nj < 4; ++nj) {
                     acc[mi][nj] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b[nj], acc[mi][nj]);
