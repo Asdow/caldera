@@ -357,7 +357,7 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
                 float s[RPG];
 #pragma unroll
                 for (int r = 0; r < RPG; ++r) {
-#if defined(__gfx1151__) || defined(__gfx1201__)
+#if defined(__gfx1100__) || defined(__gfx1151__) || defined(__gfx1201__)
                     s[r] = __builtin_nontemporal_load(&base[r * row_stride]);
 #else
                     s[r] = base[r * row_stride];
@@ -384,7 +384,7 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
                 }
 #pragma unroll
                 for (int r = 0; r < RPG; ++r) {
-#if defined(__gfx1151__) || defined(__gfx1201__)
+#if defined(__gfx1100__) || defined(__gfx1151__) || defined(__gfx1201__)
                     __builtin_nontemporal_store(s[r], &base[r * row_stride]);
 #else
                     base[r * row_stride] = s[r];

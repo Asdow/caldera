@@ -849,7 +849,7 @@ __global__ void hip_router_bf16_pair_plan_multi_kernel(const float* __restrict__
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             if (r0 + r >= n_out) break;
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(BASALT_HIP_GFX11) || defined(__gfx1200__) || defined(__gfx1201__)
             const uint32_t weight = __builtin_nontemporal_load(&wr[r][pair]);
 #else
             const uint32_t weight = wr[r][pair];
