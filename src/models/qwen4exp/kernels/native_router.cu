@@ -712,7 +712,7 @@ __global__ void hip_router_bf16_pair_plan_t1_kernel(const float* __restrict__ x,
             if (r0 + r < n_out) {
 #pragma unroll
                 for (int s = 0; s < 4; ++s) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(__gfx1200__) || defined(__gfx1201__)
                     wv[r][s] = __builtin_nontemporal_load(&wr[r][t + s * 256]);
 #else
                     wv[r][s] = wr[r][t + s * 256];
@@ -740,7 +740,7 @@ __global__ void hip_router_bf16_pair_plan_t1_kernel(const float* __restrict__ x,
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 if (r0 + r >= n_out) break;
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(__gfx1200__) || defined(__gfx1201__)
                 const uint32_t weight = __builtin_nontemporal_load(&wr[r][pair]);
 #else
                 const uint32_t weight = wr[r][pair];
@@ -823,7 +823,7 @@ __global__ void hip_router_bf16_pair_plan_t1_kernel(const float* __restrict__ x,
 }   // namespace
 
 template <int REG, int KT, bool NORM, int NT>
-__launch_bounds__(256, 2)
+__launch_bounds__(256, 4)
 __global__ void hip_router_bf16_pair_plan_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w0,
                                                        float* __restrict__ y0, int n0, const uint16_t* __restrict__ w1,
                                                        float* __restrict__ y1, int n_in, int32_t* __restrict__ ids,
@@ -849,7 +849,11 @@ __global__ void hip_router_bf16_pair_plan_multi_kernel(const float* __restrict__
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             if (r0 + r >= n_out) break;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+            const uint32_t weight = __builtin_nontemporal_load(&wr[r][pair]);
+#else
             const uint32_t weight = wr[r][pair];
+#endif
             acc[r] = __fmaf_rn(router_f32_from_bf16((uint16_t) weight), in.x, acc[r]);
             acc[r] = __fmaf_rn(router_f32_from_bf16((uint16_t) (weight >> 16)), in.y, acc[r]);
         }

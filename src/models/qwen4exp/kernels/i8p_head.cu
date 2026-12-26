@@ -117,7 +117,7 @@ __device__ __forceinline__ void row_sums(const i8p::Block (&b)[2], const int4 (&
 // loaded while this one is computed.  Otherwise a slice of rows per block: the (row, column) pairs whose upper edge in y
 // reaches the column's threshold, a warp per listed row.
 template <int NC>
-__global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sw,
+__global__ void __launch_bounds__(NT, 3) i8p_rows_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sw,
                                                   const int8_t* x, const float* xs, float* __restrict__ y, int n_rows,
                                                   int ld, const int32_t* ids, int per_block, const int* __restrict__ k,
                                                   const VScratch* __restrict__ vs) {

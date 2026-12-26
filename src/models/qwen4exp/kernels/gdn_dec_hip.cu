@@ -75,7 +75,7 @@ __global__ __launch_bounds__(512, 1) void rec_fused_hip_kernel(DecRecArgs a, int
     float s[32];
 #pragma unroll
     for (int r = 0; r < 32; ++r) {
-#if defined(__gfx1151__)
+#if defined(__gfx1151__) || defined(__gfx1201__)
         s[r] = __builtin_nontemporal_load(&base[r * row_stride]);
 #else
         s[r] = base[r * row_stride];
@@ -283,7 +283,7 @@ __global__ __launch_bounds__(512, 1) void rec_fused_hip_kernel(DecRecArgs a, int
     if (in_place) {
 #pragma unroll
         for (int r = 0; r < 32; ++r) {
-#if defined(__gfx1151__)
+#if defined(__gfx1151__) || defined(__gfx1201__)
             __builtin_nontemporal_store(s[r], &base[r * row_stride]);
 #else
             base[r * row_stride] = s[r];

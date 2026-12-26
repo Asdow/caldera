@@ -135,7 +135,7 @@ __global__ void __launch_bounds__(128) hip_i8row_swiglu_down_scale_kernel(
     if (steps == 1) {
         uint4 wq0;
         if (b < nb) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(__gfx1200__) || defined(__gfx1201__)
             using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
             const v4u32 pv = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(wr));
             wq0 = make_uint4(pv[0], pv[1], pv[2], pv[3]);
@@ -197,7 +197,7 @@ __global__ void __launch_bounds__(128) hip_i8row_swiglu_down_scale_kernel(
 #pragma unroll
         for (int i = 0; i < B; ++i) {
             if (s0 + i < steps && (s0 + i) * 16 + b < nb) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(__gfx1200__) || defined(__gfx1201__)
                 using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
                 const v4u32 pv = __builtin_nontemporal_load(
                     reinterpret_cast<const v4u32*>(wr + (size_t) (s0 + i) * 512));
@@ -323,7 +323,7 @@ __global__ void __launch_bounds__(128) hip_swiglu_q8_kernel(
 }
 
 template<int NC>
-__global__ void __launch_bounds__(128) hip_i8row_down_q8_scale_kernel(
+__global__ void __launch_bounds__(128, 8) hip_i8row_down_q8_scale_kernel(
         const int8_t* __restrict__ w, const float* __restrict__ scales,
         const float* __restrict__ g, float* __restrict__ out,
         int n_in, int n_out) {
@@ -348,7 +348,7 @@ __global__ void __launch_bounds__(128) hip_i8row_down_q8_scale_kernel(
     if (steps == 1) {
         uint4 wq0;
         if (b < nb) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(__gfx1200__) || defined(__gfx1201__)
             using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
             const v4u32 pv = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(wr));
             wq0 = make_uint4(pv[0], pv[1], pv[2], pv[3]);
@@ -376,7 +376,7 @@ __global__ void __launch_bounds__(128) hip_i8row_down_q8_scale_kernel(
 #pragma unroll
             for (int i = 0; i < B; ++i) {
                 if (s0 + i < steps && (s0 + i) * 16 + b < nb) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(__gfx1200__) || defined(__gfx1201__)
                     using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
                     const v4u32 pv = __builtin_nontemporal_load(
                         reinterpret_cast<const v4u32*>(wr + (size_t) (s0 + i) * 512));
@@ -495,7 +495,7 @@ static bool hip_shexp_is_gfx11() {
 }
 
 __device__ __forceinline__ uint4 hip_shexp_load16(const uint8_t* p) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(__gfx1200__) || defined(__gfx1201__)
     using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
     const v4u32 pv = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(p));
     return make_uint4(pv[0], pv[1], pv[2], pv[3]);

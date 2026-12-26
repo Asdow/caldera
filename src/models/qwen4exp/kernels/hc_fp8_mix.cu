@@ -1167,7 +1167,7 @@ __device__ __forceinline__ std::uint32_t hip_f32x2_to_bf16x2_exact(float f0, flo
 #endif
 
 template <int NT>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 hip_hc_down_inject_wmma_gfx12_kernel(const std::uint16_t* __restrict__ xn,
                                      const std::uint8_t* __restrict__ down_codes,
                                      const std::uint16_t* __restrict__ w_inject,
@@ -1286,7 +1286,7 @@ hip_hc_down_inject_wmma_gfx12_kernel(const std::uint16_t* __restrict__ xn,
 }
 
 template <int NT>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 hip_hc_up_mix_wmma_gfx12_kernel(const std::uint16_t* __restrict__ xn,
                                 const float* __restrict__ lo_part,
                                 const std::uint16_t* __restrict__ down_scales,
