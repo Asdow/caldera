@@ -64,7 +64,7 @@ q8_gemv_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt
 #pragma unroll
     for (int t = 0; t < TCap; ++t) acc[t] = 0.0f;
     for (int kt = 0; kt < k; kt += 256) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
         using v2u32 = unsigned int __attribute__((ext_vector_type(2)));
         using v2bf16 = short __attribute__((ext_vector_type(2)));
         const v2u32 cv = __builtin_nontemporal_load(reinterpret_cast<const v2u32*>(codes_row + kt + col_off));

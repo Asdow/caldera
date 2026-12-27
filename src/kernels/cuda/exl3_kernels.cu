@@ -1745,8 +1745,10 @@ exl3_pair_rows_v8_dev_t1_kernel(PairV8DevArgs a, Exl3FusedEpilogue ep = {}) {
 #endif
 
 template<int NWARP, int EPILOGUE = 0>
-#if defined(BASALT_HIP_GFX11) || defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(BASALT_HIP_GFX11)
 __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : 4) exl3_pair_rows_v8_dev_kernel(
+#elif defined(__gfx1200__) || defined(__gfx1201__)
+__global__ void __launch_bounds__(32 * NWARP, 4) exl3_pair_rows_v8_dev_kernel(
 #elif defined(BASALT_HIP_GFX103)
 __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 : 4)) exl3_pair_rows_v8_dev_kernel(
 #elif defined(__HIPCC__)
@@ -2003,7 +2005,7 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
                 {
                     const uint32_t* tp0 = w + band_words<K2, N>(8 * nb + 4 * half_out + n8_base, kt_n) + k_off;
 #pragma unroll
-#if defined(__gfx1151__) || defined(__gfx1100__)
+#if defined(__gfx1151__) || defined(__gfx1100__) || defined(__gfx1200__) || defined(__gfx1201__)
                     for (int q = 0; q < LW::NW; ++q) cur_w[q] = __builtin_nontemporal_load(tp0 + lw.idx[q]);
 #else
                     for (int q = 0; q < LW::NW; ++q) cur_w[q] = __ldg(tp0 + lw.idx[q]);
@@ -2015,7 +2017,7 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
                     if (iter == 0) {
                         const uint32_t* tp_nxt = w + band_words<K2, N>(8 * nb + 4 * half_out + n8_base + 2, kt_n) + k_off;
 #pragma unroll
-#if defined(__gfx1151__) || defined(__gfx1100__)
+#if defined(__gfx1151__) || defined(__gfx1100__) || defined(__gfx1200__) || defined(__gfx1201__)
                         for (int q = 0; q < LW::NW; ++q) nxt_w[q] = __builtin_nontemporal_load(tp_nxt + lw.idx[q]);
 #else
                         for (int q = 0; q < LW::NW; ++q) nxt_w[q] = __ldg(tp_nxt + lw.idx[q]);

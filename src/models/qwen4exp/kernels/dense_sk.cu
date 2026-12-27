@@ -1303,7 +1303,7 @@ void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, flo
                 sm_count[dev] = prop.multiProcessorCount;
             }
         }
-        if (dev >= 0 && dev < 64 && arch_major[dev] == 11) {
+        if (dev >= 0 && dev < 64 && (arch_major[dev] == 11 || arch_major[dev] == 12)) {
             constexpr int R = (CH == 4) ? 4 : 2;
             const int max_blocks = (n0 + n1) / R;
             const int mult = 8;
