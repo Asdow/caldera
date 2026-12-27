@@ -1981,7 +1981,7 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
     const int kt_n = n_in / 16;
 #if defined(__HIPCC__)
-#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1151__)
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1151__) || defined(__gfx1100__)
     constexpr bool kDqUse32 = true;
 #else
     constexpr bool kDqUse32 = false;
@@ -2003,7 +2003,7 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
                 {
                     const uint32_t* tp0 = w + band_words<K2, N>(8 * nb + 4 * half_out + n8_base, kt_n) + k_off;
 #pragma unroll
-#if defined(__gfx1151__)
+#if defined(__gfx1151__) || defined(__gfx1100__)
                     for (int q = 0; q < LW::NW; ++q) cur_w[q] = __builtin_nontemporal_load(tp0 + lw.idx[q]);
 #else
                     for (int q = 0; q < LW::NW; ++q) cur_w[q] = __ldg(tp0 + lw.idx[q]);
@@ -2015,7 +2015,7 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
                     if (iter == 0) {
                         const uint32_t* tp_nxt = w + band_words<K2, N>(8 * nb + 4 * half_out + n8_base + 2, kt_n) + k_off;
 #pragma unroll
-#if defined(__gfx1151__)
+#if defined(__gfx1151__) || defined(__gfx1100__)
                         for (int q = 0; q < LW::NW; ++q) nxt_w[q] = __builtin_nontemporal_load(tp_nxt + lw.idx[q]);
 #else
                         for (int q = 0; q < LW::NW; ++q) nxt_w[q] = __ldg(tp_nxt + lw.idx[q]);
