@@ -1150,7 +1150,7 @@ template <bool IsBF16>
 static void launch_wmma_gfx11(const uint16_t* X, const uint16_t* W, float* Y,
                               int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                               void* ws, size_t ws_bytes, cudaStream_t s, bool is12 = false, int cu_count = 84) {
-    const int min_ctas_128 = (cu_count == 84) ? 128 : (cu_count * 3) / 2;
+    const int min_ctas_128 = (cu_count == 84) ? 128 : (!is12 && cu_count <= 64) ? cu_count : (cu_count * 3) / 2;
     auto try_splitk = [&](int bm, int bn, int nth, int gx, int gy) -> bool {
         if (!ws || K < 256) return false;
         const int tiles = gx * gy;
