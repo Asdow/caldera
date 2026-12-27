@@ -1172,6 +1172,22 @@ __global__ void __launch_bounds__(256, 1)
                         q_u4 = make_uint4(pack_h2(x0.x, x0.y), pack_h2(x0.z, x0.w), pack_h2(y0.x, y0.y), pack_h2(y0.z, y0.w));
                     }
                 }
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)
+                using v2f16_q = _Float16 __attribute__((ext_vector_type(2)));
+                v2f16_q qv[4];
+                __builtin_memcpy(qv, &q_u4, 16);
+#pragma unroll
+                for (int i = 0; i < NK_G; ++i) {
+                    const int r = l_g * NK_G + i;
+                    const uint4 k_u4 = *reinterpret_cast<const uint4*>(s.c.dec + r * 256 + swz(r, d));
+                    v2f16_q kv[4];
+                    __builtin_memcpy(kv, &k_u4, 16);
+                    score[i] = __builtin_amdgcn_fdot2(qv[0], kv[0], score[i], false);
+                    score[i] = __builtin_amdgcn_fdot2(qv[1], kv[1], score[i], false);
+                    score[i] = __builtin_amdgcn_fdot2(qv[2], kv[2], score[i], false);
+                    score[i] = __builtin_amdgcn_fdot2(qv[3], kv[3], score[i], false);
+                }
+#else
                 const __half2* qh2 = reinterpret_cast<const __half2*>(&q_u4);
                 const float2 q0 = __half22float2(qh2[0]);
                 const float2 q1 = __half22float2(qh2[1]);
@@ -1195,6 +1211,7 @@ __global__ void __launch_bounds__(256, 1)
                     score[i] = fmaf(q3.x, k3.x, score[i]);
                     score[i] = fmaf(q3.y, k3.y, score[i]);
                 }
+#endif
             }
 #pragma unroll
             for (int i = 0; i < NK_G; ++i) {
@@ -1247,6 +1264,54 @@ __global__ void __launch_bounds__(256, 1)
             for (int i = 0; i < NK_G / 2; ++i) {
                 p_grp[i] = __shfl_sync(0xffffffffu, p_u[i], src_lane);
             }
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)
+            if constexpr (!Q8) {
+                using v2f16_p = _Float16 __attribute__((ext_vector_type(2)));
+#pragma unroll
+                for (int p = 0; p < NK_G / 2; ++p) {
+                    const int r0 = g_k * NK_G + 2 * p;
+                    const int r1 = r0 + 1;
+                    v2f16_p pv2;
+                    __builtin_memcpy(&pv2, &p_grp[p], 4);
+#pragma unroll
+                    for (int db = 0; db < 8; ++db) {
+                        const int d = d_base + db * 8;
+                        const uint4 v0 = *reinterpret_cast<const uint4*>(vs + r0 * 256 + swz(r0, d));
+                        const uint4 v1 = *reinterpret_cast<const uint4*>(vs + r1 * 256 + swz(r1, d));
+                        const uint32_t v0w[4] = {v0.x, v0.y, v0.z, v0.w};
+                        const uint32_t v1w[4] = {v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const uint32_t p_lo = __byte_perm(v0w[j], v1w[j], 0x5410);
+                            const uint32_t p_hi = __byte_perm(v0w[j], v1w[j], 0x7632);
+                            v2f16_p vp0, vp1;
+                            __builtin_memcpy(&vp0, &p_lo, 4);
+                            __builtin_memcpy(&vp1, &p_hi, 4);
+                            acc[db * 8 + 2 * j + 0] = __builtin_amdgcn_fdot2(pv2, vp0, acc[db * 8 + 2 * j + 0], false);
+                            acc[db * 8 + 2 * j + 1] = __builtin_amdgcn_fdot2(pv2, vp1, acc[db * 8 + 2 * j + 1], false);
+                        }
+                    }
+                }
+            } else {
+                const __half2* ph2 = reinterpret_cast<const __half2*>(p_grp);
+#pragma unroll
+                for (int i = 0; i < NK_G; ++i) {
+                    const int r = g_k * NK_G + i;
+                    const float2 p2 = __half22float2(ph2[i >> 1]);
+                    const float pv = (i & 1) ? p2.y : p2.x;
+#pragma unroll
+                    for (int db = 0; db < 8; ++db) {
+                        const int d = d_base + db * 8;
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const uint16_t vu = vs[(d + j) * N + swz_v(d + j, r)];
+                            const float vf = __half2float(__ushort_as_half(vu));
+                            acc[db * 8 + j] = fmaf(pv, vf, acc[db * 8 + j]);
+                        }
+                    }
+                }
+            }
+#else
             const __half2* ph2 = reinterpret_cast<const __half2*>(p_grp);
 #pragma unroll
             for (int i = 0; i < NK_G; ++i) {
@@ -1279,6 +1344,7 @@ __global__ void __launch_bounds__(256, 1)
                     }
                 }
             }
+#endif
         }
     }
     float pmax = 0.0f;
