@@ -21,6 +21,16 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+__device__ __forceinline__ uint4 gr_stream16(const uint4* p) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
+    const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+#else
+    return __ldg(p);
+#endif
+}
+
 // 8 bf16 packed in a uint4 against 8 floats.
 __device__ __forceinline__ float dot8(const uint4 w, const float* x) {
     float acc = 0.0f;
@@ -202,7 +212,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_multi_kernel(GrMulti m) {
         uint4 wv[TQ];
         if (active) {
 #pragma unroll
-            for (int q = 0; q < TQ; ++q) wv[q] = __ldg(w4 + base / 8 + lane + 32 * q);
+            for (int q = 0; q < TQ; ++q) wv[q] = gr_stream16(w4 + base / 8 + lane + 32 * q);
         }
         __syncthreads();                                   // the previous tile is consumed
         const float4* src4 = reinterpret_cast<const float4*>(m.xn);
@@ -255,8 +265,8 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     for (int r = warp; r < HC * UPM_COLS; r += WARPS) {
         const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
-        const uint4 wa = __ldg(w4 + lane);
-        const uint4 wb = lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0);
+        const uint4 wa = gr_stream16(w4 + lane);
+        const uint4 wb = lane < LR / 8 - 32 ? gr_stream16(w4 + 32 + lane) : make_uint4(0, 0, 0, 0);
         // the epilogue inputs of this lane's token, fetched while the dots run
         float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
         bool apply = false;
@@ -504,7 +514,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_deep_kernel(GrMulti m)
 #pragma unroll
         for (int p = 0; p < RING; ++p)
 #pragma unroll
-            for (int q = 0; q < HQ; ++q) w[p][q] = __ldg(w4 + p * (H_TILE / 8) + lane + 32 * q);
+            for (int q = 0; q < HQ; ++q) w[p][q] = gr_stream16(w4 + p * (H_TILE / 8) + lane + 32 * q);
     }
     pdl_wait();   // the weights above are constant; the activations below are the previous kernel's
     stage_htile(m, T, 0, hbuf, t);
@@ -531,7 +541,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_deep_kernel(GrMulti m)
             }
             if (h + RING < N_HTILES) {                  // the slot just summed takes the tile RING ahead
 #pragma unroll
-                for (int q = 0; q < HQ; ++q) w[h % RING][q] = __ldg(w4 + (h + RING) * (H_TILE / 8) + lane + 32 * q);
+                for (int q = 0; q < HQ; ++q) w[h % RING][q] = gr_stream16(w4 + (h + RING) * (H_TILE / 8) + lane + 32 * q);
             }
         }
         __syncthreads();                                // every warp is done with buffer h & 1

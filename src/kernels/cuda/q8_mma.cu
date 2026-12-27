@@ -63,12 +63,26 @@ q8_gemv_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt
     float acc[TCap];
 #pragma unroll
     for (int t = 0; t < TCap; ++t) acc[t] = 0.0f;
-    for (int kt = 0; kt < k; kt += 256) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
-        using v2u32 = unsigned int __attribute__((ext_vector_type(2)));
-        using v2bf16 = short __attribute__((ext_vector_type(2)));
-        const v2u32 cv = __builtin_nontemporal_load(reinterpret_cast<const v2u32*>(codes_row + kt + col_off));
-        const uint16_t s16 = scales_row[(kt >> 5) + grp_in_256];
+    using v2u32 = unsigned int __attribute__((ext_vector_type(2)));
+    using v2bf16 = short __attribute__((ext_vector_type(2)));
+    v2u32 cv_cur = {};
+    uint16_t s16_cur = 0;
+    if (k > 0) {
+        cv_cur = __builtin_nontemporal_load(reinterpret_cast<const v2u32*>(codes_row + col_off));
+        s16_cur = scales_row[grp_in_256];
+    }
+    for (int kt = 0; kt < k; kt += 256) {
+        v2u32 cv_nxt = {};
+        uint16_t s16_nxt = 0;
+        if (kt + 256 < k) {
+            cv_nxt = __builtin_nontemporal_load(reinterpret_cast<const v2u32*>(codes_row + kt + 256 + col_off));
+            s16_nxt = scales_row[((kt + 256) >> 5) + grp_in_256];
+        }
+        const v2u32 cv = cv_cur;
+        const uint16_t s16 = s16_cur;
+        cv_cur = cv_nxt;
+        s16_cur = s16_nxt;
         const float sc = __half2float(*reinterpret_cast<const __half*>(&s16));
         const int32_t w0 = static_cast<int32_t>(cv[0]);
         const int32_t w1 = static_cast<int32_t>(cv[1]);
@@ -105,7 +119,9 @@ q8_gemv_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt
             dot = __builtin_amdgcn_fdot2_f32_bf16(wp3, x3, dot, false);
             acc[t] = fmaf(dot, sc, acc[t]);
         }
+    }
 #else
+    for (int kt = 0; kt < k; kt += 256) {
         const uint2 c8 = *reinterpret_cast<const uint2*>(codes_row + kt + col_off);
         const uint16_t s16 = scales_row[(kt >> 5) + grp_in_256];
         const float sc = __half2float(*reinterpret_cast<const __half*>(&s16));
@@ -133,8 +149,8 @@ q8_gemv_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt
                                    fw7 * bf16_hi_f32(xv.w))))))));
             acc[t] = fmaf(dot, sc, acc[t]);
         }
-#endif
     }
+#endif
 #pragma unroll
     for (int t = 0; t < TCap; ++t) {
         if (t < t_cnt) {
