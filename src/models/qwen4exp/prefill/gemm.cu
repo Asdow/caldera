@@ -3402,10 +3402,10 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
                 const int cu = hip_cu_count(dev);
                 const int gx128 = (int) ((N + 127) / 128);
                 if (max2 <= 16) {
-                    if (cu <= 24 && gx128 * n2 >= cu) dispatch_bucket(b2, n2, 16, 128, 128, 5);
+                    if (cu <= 40 && gx128 * n2 >= cu) dispatch_bucket(b2, n2, 16, 128, 128, 5);
                     else dispatch_bucket(b2, n2, 16, 64, 64, 6);
                 } else {
-                    if (cu <= 24 && gx128 * n2 >= cu) dispatch_bucket(b2, n2, 32, 128, 128, 7);
+                    if (cu <= 40 && gx128 * n2 >= cu) dispatch_bucket(b2, n2, 32, 128, 128, 7);
                     else dispatch_bucket(b2, n2, 32, 64, 128, 8);
                 }
             } else if (max2 <= 16) {
