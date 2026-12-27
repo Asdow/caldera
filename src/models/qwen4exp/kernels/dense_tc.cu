@@ -1524,9 +1524,31 @@ void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out
 }  // namespace
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+bool hip_q8_wmma_supported() noexcept {
+    static int arch[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int m = arch[dev];
+    if (m == 0) {
+        cudaDeviceProp prop{};
+        m = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) ? prop.major : -1;
+        arch[dev] = m;
+    }
+    return m == 11 || m == 12;
+}
+#endif
+
 bool dense_tc_supported(int t, int n_in) noexcept {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    return t == kNativeI8Row && (n_in == 2048 || n_in == 2560 || n_in == 3072 || n_in == 4096 || n_in == 6144);
+    if (t == kNativeI8Row)
+        return n_in == 2048 || n_in == 2560 || n_in == 3072 || n_in == 4096 || n_in == 6144;
+    if (t == 8)
+        return hip_q8_wmma_supported() && n_in > 0 && n_in % 512 == 0;
+    return false;
 #else
     return n_in > 0 && n_in % 512 == 0 &&
            (t == 12 || t == 13 || t == 14 || t == 23 || t == 21 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row);
@@ -1536,7 +1558,9 @@ bool dense_tc_supported(int t, int n_in) noexcept {
 bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
     if (w == nullptr || n_out < 1 || ((uintptr_t) w & 3) != 0) return false;
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    return t == kNativeI8Row && dense_sk_supported(n_in, 1, n_out, 0, w, nullptr, w);
+    if (t == kNativeI8Row) return dense_sk_supported(n_in, 1, n_out, 0, w, nullptr, w);
+    if (t == 8) return dense_tc_supported(t, n_in);
+    return false;
 #else
     return dense_tc_supported(t, n_in);
 #endif
@@ -1544,7 +1568,7 @@ bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
 
 bool dense_tc_type_on(int t) noexcept {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    return t == kNativeI8Row;
+    return t == kNativeI8Row || (t == 8 && hip_q8_wmma_supported());
 #else
     if (t == kNativeI8Row) return true;
     constexpr int m = 255;   // Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_S, Q3_K, Q2_0, Q8_0
@@ -1554,6 +1578,9 @@ bool dense_tc_type_on(int t) noexcept {
 
 DenseTcLayout dense_tc_layout(int type, int n_in, int n_out, const void* w) noexcept {
     if (!dense_tc_supported(type, n_in, n_out, w) || !dense_tc_type_on(type)) return DenseTcLayout::none;
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    if (type == 8) return DenseTcLayout::tile;
+#endif
     switch (type) {
         case 12: return layout_of<12>(w, n_in, n_out);
         case 13: return layout_of<13>(w, n_in, n_out);
@@ -1599,6 +1626,12 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
         dense_sk(w, y, n_out, nullptr, nullptr, 0, x, n_in, ncols, stream);
         return;
     }
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    if (type == 8 && dense_sk_q8_supported(n_in, ncols, n_out, 0, w, nullptr, x)) {
+        dense_sk_q8(DenseTcLayout::tile, w, y, n_out, nullptr, nullptr, 0, x, n_in, ncols, stream);
+        return;
+    }
+#else
     if (type == 8 && ncols > kMaxCols && dense_sk_q8_supported(n_in, ncols, n_out, 0, w, nullptr, x)) {
         const DenseTcLayout lay = layout_of<8>(w, n_in, n_out);
         if (lay != DenseTcLayout::one || ncols > 16) {
@@ -1606,6 +1639,7 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
             return;
         }
     }
+#endif
     if (ncols > kMaxCols && wide_ok(type, w, x, n_in) && dense_tc_supported(type, n_in, n_out, w)) {
         launch_wide_one(w, x, y, n_in, n_out, ncols, (cudaStream_t) stream);
         const cudaError_t e = cudaGetLastError();
@@ -1623,7 +1657,11 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
 
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    return t0 == kNativeI8Row && t1 == kNativeI8Row && (n_in == 2048 || n_in == 2560 || n_in == 3072 || n_in == 4096 || n_in == 6144);
+    if (t0 == kNativeI8Row && t1 == kNativeI8Row)
+        return n_in == 2048 || n_in == 2560 || n_in == 3072 || n_in == 4096 || n_in == 6144;
+    if (t0 == 8 && t1 == 8)
+        return hip_q8_wmma_supported() && n_in > 0 && n_in % 512 == 0;
+    return false;
 #else
     auto ok = [&](int t) {
         return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row;
@@ -1688,10 +1726,17 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
         dense_sk(w0, y0, n_out0, w1, y1, n_out1, x_q8_1, n_in, ncols, stream);
         return;
     }
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    if (t0 == 8 && t1 == 8 && dense_sk_q8_supported(n_in, ncols, n_out0, n_out1, w0, w1, x_q8_1)) {
+        dense_sk_q8(DenseTcLayout::tile, w0, y0, n_out0, w1, y1, n_out1, x_q8_1, n_in, ncols, stream);
+        return;
+    }
+#else
     if (t0 == 8 && t1 == 8 && ncols > kMaxCols && dense_sk_q8_supported(n_in, ncols, n_out0, n_out1, w0, w1, x_q8_1)) {
         dense_sk_q8(DenseTcLayout::tile, w0, y0, n_out0, w1, y1, n_out1, x_q8_1, n_in, ncols, stream);
         return;
     }
+#endif
     if (ncols > kMaxCols && t0 == kNativeI8Row && t1 == kNativeI8Row && wide_ok(t0, w0, x_q8_1, n_in) &&
         wide_ok(t1, w1, x_q8_1, n_in) && dense_tc_pair_supported(t0, t1, n_in)) {
         const PairMat m0{(const uint8_t*) w0, y0, t0, n_out0}, m1{(const uint8_t*) w1, y1, t1, n_out1};
