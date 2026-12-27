@@ -41,7 +41,7 @@ __device__ __forceinline__ uint32_t pack_bf16_pair(float a, float b) {
 // Fast Wave32 vectorized GEMV for small token counts (T <= 8): 4 waves/block, 1 wave per output row.
 // Coalesced 256B int8 loads (8 codes/lane) + coalesced 512B BF16 activation loads (8 bf16/lane), zero LDS, zero barriers.
 template <int TCap>
-__global__ void __launch_bounds__(128, 4)
+__global__ void __launch_bounds__(128, 8)
 q8_gemv_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt) {
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -90,7 +90,8 @@ q8_gemv_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt
         const v2bf16 wp3 = i8_pair_to_v2bf16((w1 << 8)  >> 24,  w1        >> 24);
 #pragma unroll
         for (int t = 0; t < TCap; ++t) {
-            const int tr = (t < t_cnt) ? t : 0;
+            if (t >= t_cnt) break;
+            const int tr = t;
             const uint4 xv = *reinterpret_cast<const uint4*>(x + (int64_t)tr * k + kt + col_off);
             v2bf16 x0, x1, x2, x3;
             __builtin_memcpy(&x0, &xv.x, 4);

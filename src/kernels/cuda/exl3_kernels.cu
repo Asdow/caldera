@@ -1748,7 +1748,7 @@ template<int NWARP, int EPILOGUE = 0>
 #if defined(BASALT_HIP_GFX11)
 __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : 4) exl3_pair_rows_v8_dev_kernel(
 #elif defined(__gfx1200__) || defined(__gfx1201__)
-__global__ void __launch_bounds__(32 * NWARP, 4) exl3_pair_rows_v8_dev_kernel(
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : 4) exl3_pair_rows_v8_dev_kernel(
 #elif defined(BASALT_HIP_GFX103)
 __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 : 4)) exl3_pair_rows_v8_dev_kernel(
 #elif defined(__HIPCC__)

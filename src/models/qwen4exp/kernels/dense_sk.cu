@@ -1176,7 +1176,7 @@ __global__ void __launch_bounds__(256, 4) dense_sk_wmma_gfx12_kernel(const uint8
 
 // 32 rows/CTA variant: reuses X registers across two 16-row N tiles (exact same chain order).
 template <int T, int CH>
-__global__ void __launch_bounds__(256, CH == 4 ? 4 : 2) dense_sk_wmma_gfx12_32_kernel(
+__global__ void __launch_bounds__(256, (CH == 4 || T <= 4) ? 4 : 2) dense_sk_wmma_gfx12_32_kernel(
     const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
     const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
     const uint8_t* __restrict__ x) {

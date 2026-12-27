@@ -138,7 +138,7 @@ __global__ void __launch_bounds__(NT, 3) i8p_rows_kernel(const uint8_t* __restri
         if (ids == nullptr && row0 < n_rows) load_row<true, true>(w + (size_t) row0 * i8p::kRowBytes, lane, cur);
         pdl_wait();
         if (ids != nullptr && row0 < n_rows)
-#if defined(__gfx1151__)
+#if defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
             load_row<true, true>(w + (size_t) max(ids[row0], 0) * i8p::kRowBytes, lane, cur);
 #else
             load_row<true, false>(w + (size_t) max(ids[row0], 0) * i8p::kRowBytes, lane, cur);
@@ -150,7 +150,7 @@ __global__ void __launch_bounds__(NT, 3) i8p_rows_kernel(const uint8_t* __restri
             const int r = ids != nullptr ? max(ids[i], 0) : i;
             if (i + stride < n_rows) {
                 const int rn = ids != nullptr ? max(ids[i + stride], 0) : i + stride;
-#if defined(__gfx1151__)
+#if defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
                 if (ids != nullptr) load_row<true, true>(w + (size_t) rn * i8p::kRowBytes, lane, nxt);
 #else
                 if (ids != nullptr) load_row<true, false>(w + (size_t) rn * i8p::kRowBytes, lane, nxt);
@@ -188,14 +188,14 @@ __global__ void __launch_bounds__(NT, 3) i8p_rows_kernel(const uint8_t* __restri
     }
     __syncthreads();
     const int n = cnt;
-#if defined(__gfx1151__)
+#if defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
     if (warp < n) load_row<true, true>(w + (size_t) (r0 + (int) (list[warp] & 0xffffu)) * i8p::kRowBytes, lane, cur);
 #else
     if (warp < n) load_row<true, false>(w + (size_t) (r0 + (int) (list[warp] & 0xffffu)) * i8p::kRowBytes, lane, cur);
 #endif
     for (int i = warp; i < n; i += WPB) {
         if (i + WPB < n)
-#if defined(__gfx1151__)
+#if defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
             load_row<true, true>(w + (size_t) (r0 + (int) (list[i + WPB] & 0xffffu)) * i8p::kRowBytes, lane, nxt);
 #else
             load_row<true, false>(w + (size_t) (r0 + (int) (list[i + WPB] & 0xffffu)) * i8p::kRowBytes, lane, nxt);
