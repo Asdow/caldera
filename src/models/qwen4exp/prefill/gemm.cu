@@ -3390,7 +3390,7 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
                     else
                         dispatch_bucket(b0, n0, 64, 64, 128, 9);
                     if (cu <= 24 && gx128 * n1 >= cu) dispatch_bucket(b1, n1, 64, 128, 128, 4);
-                    else dispatch_bucket(b1, n1, 64, 64, 128, 9);
+                    else dispatch_bucket(b1, n1, 32, 64, 128, 8);
                 } else {
                     dispatch_bucket(b0, n0, 128, 128, 256, 0);
                     dispatch_bucket(b1, n1, 32, 32, 128, 1);
