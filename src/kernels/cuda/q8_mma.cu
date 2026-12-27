@@ -26,6 +26,7 @@ struct Segs {
     int n;
 };
 using v8bf16 = short __attribute__((ext_vector_type(8)));
+using v16bf16 = short __attribute__((ext_vector_type(16)));
 using v8f32  = float  __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ float bf16_lo_f32(uint32_t pair) { return __uint_as_float(pair << 16); }
 __device__ __forceinline__ float bf16_hi_f32(uint32_t pair) { return __uint_as_float(pair & 0xFFFF0000u); }
@@ -152,7 +153,7 @@ q8_gemv_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt
 template <int BN_TILE>
 __global__ void __launch_bounds__(128, 2)
 q8_wmma_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     static_assert(BN_TILE == 16 || BN_TILE == 32 || BN_TILE == 64);
     constexpr int BM = 64;
     constexpr int BK = 64;
@@ -236,6 +237,7 @@ q8_wmma_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt
         __syncthreads();
 #pragma unroll
         for (int ks = 0; ks < BK; ks += 16) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
             v8bf16 a_f[WT];
 #pragma unroll
             for (int ti = 0; ti < WT; ++ti)
@@ -247,16 +249,37 @@ q8_wmma_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt
                 for (int ti = 0; ti < WT; ++ti)
                     acc[ti][ri] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a_f[ti], b_f, acc[ti][ri]);
             }
+#else
+            v16bf16 a_f[WT];
+#pragma unroll
+            for (int ti = 0; ti < WT; ++ti)
+                a_f[ti] = *reinterpret_cast<const v16bf16*>(&sb[wn * (WT * 16) + ti * 16 + l_row][ks]);
+#pragma unroll
+            for (int ri = 0; ri < WR; ++ri) {
+                const v16bf16 b_f = *reinterpret_cast<const v16bf16*>(&sa[wm * (WR * 16) + ri * 16 + l_row][ks]);
+#pragma unroll
+                for (int ti = 0; ti < WT; ++ti)
+                    acc[ti][ri] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_f[ti], b_f, acc[ti][ri]);
+            }
+#endif
         }
         __syncthreads();
     }
     const int d_col = lane & 15;
+#if defined(__gfx1200__) || defined(__gfx1201__)
     const int d_r0  = (lane >> 4) * 8;
+#else
+    const int d_half = lane >> 4;
+#endif
 #pragma unroll
     for (int ti = 0; ti < WT; ++ti) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
             const int tok = tok0 + wn * (WT * 16) + ti * 16 + d_r0 + i;
+#else
+            const int tok = tok0 + wn * (WT * 16) + ti * 16 + d_half + 2 * i;
+#endif
             if (tok >= t_cnt) continue;
             float* const yrow = sg.y + (int64_t)tok * sg.ld_y;
 #pragma unroll
@@ -289,7 +312,7 @@ bool is_gfx12_device() {
     if (dev >= 0 && dev < 16 && cached[dev] >= 0) return cached[dev] != 0;
     hipDeviceProp_t prop{};
     const bool g12 = (hipGetDeviceProperties(&prop, dev) == hipSuccess) &&
-                     (std::strncmp(prop.gcnArchName, "gfx12", 5) == 0);
+                     (std::strncmp(prop.gcnArchName, "gfx12", 5) == 0 || std::strncmp(prop.gcnArchName, "gfx11", 5) == 0);
     if (dev >= 0 && dev < 16) cached[dev] = g12 ? 1 : 0;
     return g12;
 }
