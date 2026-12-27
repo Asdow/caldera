@@ -1672,7 +1672,7 @@ f16_vdot2_gfx103_kernel(const uint16_t* __restrict__ X, const uint16_t* __restri
 }
 
 template <int BM, int BN>
-__global__ void __launch_bounds__((BM == 32 && BN == 64) ? 128 : 256)
+__global__ void __launch_bounds__((BM == 32 && BN == 64) ? 128 : 256, (BM == 128 && BN == 128) ? 2 : 1)
 f16_vdot2_gfx103_grouped_kernel(F16GroupDevArgs args, int N, int K) {
 #if defined(BASALT_HIP_GFX103)
     using v2f16 = _Float16 __attribute__((ext_vector_type(2)));
@@ -1680,8 +1680,9 @@ f16_vdot2_gfx103_grouped_kernel(F16GroupDevArgs args, int N, int K) {
     constexpr int ROW_STEP = NTH / 4;
     constexpr int MA_PASS = BM / ROW_STEP;
     constexpr int NB_PASS = BN / ROW_STEP;
-    constexpr int SA_STR = BM + 4;
-    constexpr int SW_STR = BN + 4;
+    constexpr bool SWZ128 = (BM == 128 && BN == 128);
+    constexpr int SA_STR = SWZ128 ? 128 : (BM + 4);
+    constexpr int SW_STR = SWZ128 ? 128 : (BN + 4);
     constexpr int RM = (BM == 128) ? 8 : 4;
     constexpr int RN = (BN == 128) ? 8 : 4;
 
@@ -1756,9 +1757,10 @@ f16_vdot2_gfx103_grouped_kernel(F16GroupDevArgs args, int N, int K) {
         }
     };
     auto store_a = [&](int st, const uint4 vx[MA_PASS]) {
+        const int swz = SWZ128 ? (load_h << 3) : 0;
 #pragma unroll
         for (int p = 0; p < MA_PASS; ++p) {
-            const int r = load_r + p * ROW_STEP;
+            const int r = (load_r + p * ROW_STEP) ^ swz;
             sa[st][base_k + 0][r] = vx[p].x;
             sa[st][base_k + 1][r] = vx[p].y;
             sa[st][base_k + 2][r] = vx[p].z;
@@ -1766,9 +1768,10 @@ f16_vdot2_gfx103_grouped_kernel(F16GroupDevArgs args, int N, int K) {
         }
     };
     auto store_w = [&](int st, const uint4 vw[NB_PASS]) {
+        const int swz = SWZ128 ? (load_h << 3) : 0;
 #pragma unroll
         for (int p = 0; p < NB_PASS; ++p) {
-            const int r = load_r + p * ROW_STEP;
+            const int r = (load_r + p * ROW_STEP) ^ swz;
             sw[st][base_k + 0][r] = vw[p].x;
             sw[st][base_k + 1][r] = vw[p].y;
             sw[st][base_k + 2][r] = vw[p].z;
@@ -1794,26 +1797,56 @@ f16_vdot2_gfx103_grouped_kernel(F16GroupDevArgs args, int N, int K) {
                 load_a(k0 + 32, vx);
                 load_w(k0 + 32, vw);
             }
-#pragma unroll 2
-            for (int kp = 0; kp < 16; ++kp) {
-                v2f16 va[RM], vb[RN];
-                uint4 a_u0 = *reinterpret_cast<const uint4*>(&sa[cur][kp][m_base0]);
-                __builtin_memcpy(&va[0], &a_u0, 16);
-                if constexpr (RM == 8) {
-                    uint4 a_u1 = *reinterpret_cast<const uint4*>(&sa[cur][kp][m_base1]);
+            if constexpr (SWZ128) {
+#pragma unroll 1
+                for (int kp = 0; kp < 16; ++kp) {
+                    const int kswz = ((kp >> 2) & 3) << 3;
+                    v2f16 va[RM], vb0[4];
+                    uint4 a_u0 = *reinterpret_cast<const uint4*>(&sa[cur][kp][m_base0 ^ kswz]);
+                    __builtin_memcpy(&va[0], &a_u0, 16);
+                    uint4 a_u1 = *reinterpret_cast<const uint4*>(&sa[cur][kp][m_base1 ^ kswz]);
                     __builtin_memcpy(&va[4], &a_u1, 16);
-                }
-                uint4 b_u0 = *reinterpret_cast<const uint4*>(&sw[cur][kp][n_base0]);
-                __builtin_memcpy(&vb[0], &b_u0, 16);
-                if constexpr (RN == 8) {
-                    uint4 b_u1 = *reinterpret_cast<const uint4*>(&sw[cur][kp][n_base1]);
-                    __builtin_memcpy(&vb[4], &b_u1, 16);
-                }
+                    uint4 b_u0 = *reinterpret_cast<const uint4*>(&sw[cur][kp][n_base0 ^ kswz]);
+                    __builtin_memcpy(&vb0[0], &b_u0, 16);
 #pragma unroll
-                for (int j = 0; j < RN; ++j) {
+                    for (int j = 0; j < 4; ++j) {
 #pragma unroll
-                    for (int i = 0; i < RM; ++i) {
-                        acc[i][j] = __builtin_amdgcn_fdot2(va[i], vb[j], acc[i][j], false);
+                        for (int i = 0; i < RM; ++i) {
+                            acc[i][j] = __builtin_amdgcn_fdot2(va[i], vb0[j], acc[i][j], false);
+                        }
+                    }
+                    uint4 b_u1 = *reinterpret_cast<const uint4*>(&sw[cur][kp][n_base1 ^ kswz]);
+                    __builtin_memcpy(&vb0[0], &b_u1, 16);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+#pragma unroll
+                        for (int i = 0; i < RM; ++i) {
+                            acc[i][4 + j] = __builtin_amdgcn_fdot2(va[i], vb0[j], acc[i][4 + j], false);
+                        }
+                    }
+                }
+            } else {
+#pragma unroll 2
+                for (int kp = 0; kp < 16; ++kp) {
+                    v2f16 va[RM], vb[RN];
+                    uint4 a_u0 = *reinterpret_cast<const uint4*>(&sa[cur][kp][m_base0]);
+                    __builtin_memcpy(&va[0], &a_u0, 16);
+                    if constexpr (RM == 8) {
+                        uint4 a_u1 = *reinterpret_cast<const uint4*>(&sa[cur][kp][m_base1]);
+                        __builtin_memcpy(&va[4], &a_u1, 16);
+                    }
+                    uint4 b_u0 = *reinterpret_cast<const uint4*>(&sw[cur][kp][n_base0]);
+                    __builtin_memcpy(&vb[0], &b_u0, 16);
+                    if constexpr (RN == 8) {
+                        uint4 b_u1 = *reinterpret_cast<const uint4*>(&sw[cur][kp][n_base1]);
+                        __builtin_memcpy(&vb[4], &b_u1, 16);
+                    }
+#pragma unroll
+                    for (int j = 0; j < RN; ++j) {
+#pragma unroll
+                        for (int i = 0; i < RM; ++i) {
+                            acc[i][j] = __builtin_amdgcn_fdot2(va[i], vb[j], acc[i][j], false);
+                        }
                     }
                 }
             }
