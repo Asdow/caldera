@@ -102,14 +102,18 @@ __device__ __forceinline__ int dot_block(const uint32_t (&w)[8], int4 a, int4 e,
 template <int NC>
 __device__ __forceinline__ void row_sums(const i8p::Block (&b)[2], const int4 (&sx)[NC][2][i8p::kBlocks], int lane,
                                          int (&s)[NC]) {
-    uint32_t q[2][8];
-    i8p::codes(b[0], q[0]);
-    i8p::codes(b[1], q[1]);
+    uint32_t q[8];
+    int v[NC];
+    i8p::codes(b[0], q);
 #pragma unroll
     for (int j = 0; j < NC; ++j) {
-        int v = dot_block(q[0], sx[j][0][lane], sx[j][1][lane], 0);
-        v = dot_block(q[1], sx[j][0][lane + 32], sx[j][1][lane + 32], v);
-        s[j] = __reduce_add_sync(0xffffffffu, v);
+        v[j] = dot_block(q, sx[j][0][lane], sx[j][1][lane], 0);
+    }
+    i8p::codes(b[1], q);
+#pragma unroll
+    for (int j = 0; j < NC; ++j) {
+        v[j] = dot_block(q, sx[j][0][lane + 32], sx[j][1][lane + 32], v[j]);
+        s[j] = __reduce_add_sync(0xffffffffu, v[j]);
     }
 }
 
@@ -134,7 +138,11 @@ __global__ void __launch_bounds__(NT, 3) i8p_rows_kernel(const uint8_t* __restri
         if (ids == nullptr && row0 < n_rows) load_row<true, true>(w + (size_t) row0 * i8p::kRowBytes, lane, cur);
         pdl_wait();
         if (ids != nullptr && row0 < n_rows)
+#if defined(__gfx1151__)
+            load_row<true, true>(w + (size_t) max(ids[row0], 0) * i8p::kRowBytes, lane, cur);
+#else
             load_row<true, false>(w + (size_t) max(ids[row0], 0) * i8p::kRowBytes, lane, cur);
+#endif
         load_x<NC>(x, sx);
         if (tid < NC) sa[tid] = xs[tid];
         __syncthreads();
@@ -142,7 +150,11 @@ __global__ void __launch_bounds__(NT, 3) i8p_rows_kernel(const uint8_t* __restri
             const int r = ids != nullptr ? max(ids[i], 0) : i;
             if (i + stride < n_rows) {
                 const int rn = ids != nullptr ? max(ids[i + stride], 0) : i + stride;
+#if defined(__gfx1151__)
+                if (ids != nullptr) load_row<true, true>(w + (size_t) rn * i8p::kRowBytes, lane, nxt);
+#else
                 if (ids != nullptr) load_row<true, false>(w + (size_t) rn * i8p::kRowBytes, lane, nxt);
+#endif
                 else load_row<true, true>(w + (size_t) rn * i8p::kRowBytes, lane, nxt);
             }
             int s[NC];
@@ -176,10 +188,18 @@ __global__ void __launch_bounds__(NT, 3) i8p_rows_kernel(const uint8_t* __restri
     }
     __syncthreads();
     const int n = cnt;
+#if defined(__gfx1151__)
+    if (warp < n) load_row<true, true>(w + (size_t) (r0 + (int) (list[warp] & 0xffffu)) * i8p::kRowBytes, lane, cur);
+#else
     if (warp < n) load_row<true, false>(w + (size_t) (r0 + (int) (list[warp] & 0xffffu)) * i8p::kRowBytes, lane, cur);
+#endif
     for (int i = warp; i < n; i += WPB) {
         if (i + WPB < n)
+#if defined(__gfx1151__)
+            load_row<true, true>(w + (size_t) (r0 + (int) (list[i + WPB] & 0xffffu)) * i8p::kRowBytes, lane, nxt);
+#else
             load_row<true, false>(w + (size_t) (r0 + (int) (list[i + WPB] & 0xffffu)) * i8p::kRowBytes, lane, nxt);
+#endif
         int s[NC];
         row_sums<NC>(cur, sx, lane, s);
         const uint32_t e = list[i];

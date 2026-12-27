@@ -1490,6 +1490,19 @@ static bool exl3_is_gfx12_device() {
     return ok;
 }
 
+static bool exl3_is_gfx1151_device() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    static int cached[64] = {};
+    int v = cached[dev];
+    if (v != 0) return v > 0;
+    hipDeviceProp_t prop{};
+    bool ok = (hipGetDeviceProperties(&prop, dev) == hipSuccess) &&
+              (std::strstr(prop.gcnArchName, "gfx1151") != nullptr);
+    cached[dev] = ok ? 1 : -1;
+    return ok;
+}
+
 template<int KIND>
 __device__ __forceinline__ void band_rows_pair_t1_gfx11(const uint32_t* __restrict__ tiles, int n, uint32_t mult,
                                                         uint32_t mask0, uint32_t mask1, int b0, int b1, const ActRef& x,
@@ -1968,7 +1981,7 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
     const int kt_n = n_in / 16;
 #if defined(__HIPCC__)
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1151__)
     constexpr bool kDqUse32 = true;
 #else
     constexpr bool kDqUse32 = false;
@@ -2534,7 +2547,7 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
     a.nm = nm;
     if (base <= 0) return;
 #if defined(__HIPCC__)
-    const size_t dq_smem = exl3_is_gfx12_device() ? kDqSmem32 : kDqSmem;
+    const size_t dq_smem = (exl3_is_gfx12_device() || exl3_is_gfx1151_device()) ? kDqSmem32 : kDqSmem;
 #else
     constexpr size_t dq_smem = kDqSmem;
 #endif

@@ -3389,7 +3389,8 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
                         dispatch_bucket(b0, n0, 128, 128, 256, 0);
                     else
                         dispatch_bucket(b0, n0, 64, 64, 128, 9);
-                    dispatch_bucket(b1, n1, 64, 64, 128, 9);
+                    if (cu <= 24 && gx128 * n1 >= cu) dispatch_bucket(b1, n1, 64, 128, 128, 4);
+                    else dispatch_bucket(b1, n1, 64, 64, 128, 9);
                 } else {
                     dispatch_bucket(b0, n0, 128, 128, 256, 0);
                     dispatch_bucket(b1, n1, 32, 32, 128, 1);
@@ -3399,10 +3400,11 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
                 const int cu = hip_cu_count(dev);
                 const int gx128 = (int) ((N + 127) / 128);
                 if (max2 <= 16) {
-                    if (gx128 * n2 >= cu) dispatch_bucket(b2, n2, 16, 128, 128, 5);
+                    if (cu <= 24 && gx128 * n2 >= cu) dispatch_bucket(b2, n2, 16, 128, 128, 5);
                     else dispatch_bucket(b2, n2, 16, 64, 64, 6);
                 } else {
-                    dispatch_bucket(b2, n2, 32, 64, 128, 8);
+                    if (cu <= 24 && gx128 * n2 >= cu) dispatch_bucket(b2, n2, 32, 128, 128, 7);
+                    else dispatch_bucket(b2, n2, 32, 64, 128, 8);
                 }
             } else if (max2 <= 16) {
                 dispatch_bucket(b2, n2, 16, 16, 32, 3);
