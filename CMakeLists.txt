@@ -3175,7 +3175,7 @@ if(BUILD_TESTING)
   endif()
   endif()
 endif()
-if(BUILD_TESTING AND BASALT_BACKEND STREQUAL "CUDA")
+if(BUILD_TESTING)
   # NVFP4 experts through MMQ (tile loader, per-16-scale dot, scale tail in SwiGLU) against CPU references, with a
   # microbench line
   add_executable(prefill_mmq_nvfp4_test tests/cuda/prefill_mmq_nvfp4_test.cpp)
