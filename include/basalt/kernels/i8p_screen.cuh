@@ -24,6 +24,7 @@ constexpr int VTARGET = 2048;       // target disjoint warp-chunk maxima in the 
 // 0..15 sum |x|, which keeps nearly every row of a 2048-wide head.
 constexpr float kLowSpread = 7.0f * 4.61f;
 constexpr int kListCap = 1024;      // rows per block of the exact pass over a list
+constexpr int kI8pKeepMax = 64;     // maximum exact list length kept per column
 
 struct VScratch {   // the screen's last block clears the histogram and the counter for the next call
     unsigned hist[kCols][VHIST];
