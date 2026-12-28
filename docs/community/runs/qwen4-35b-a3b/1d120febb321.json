@@ -1,0 +1,37 @@
+{
+  "submitter": "remulocosta",
+  "date": "2026-12-28",
+  "commit": "56db623673",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "AMD Radeon RX 9070 XT",
+      "vram_gib": 16,
+      "power_w": 304,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 13.7
+    }
+  ],
+  "ram_gib": 92,
+  "cpu": "11th Gen Intel Core i7-11700, 8 cores",
+  "ram_gbps": 43.9,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 9426.8,
+  "prefill_64k_tps": 8920.3,
+  "decode_tps": 266.3,
+  "decode_conv_tps": 181.3,
+  "decode_struct_tps": 329.4,
+  "decode_prose_tps": 158.1,
+  "accept_conv_pct": 67.2,
+  "accept_struct_pct": 93.4,
+  "accept_prose_pct": 62.5,
+  "draft_len_conv": 2.6,
+  "draft_len_struct": 7.4,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "PowerColor Reaper on PCIe 4.0 x8 (the 5.0 x16 above is the link inside the card), Z590 AORUS MASTER, 96 GB DDR4-3466, display on the iGPU, ROCm 10.2"
+}

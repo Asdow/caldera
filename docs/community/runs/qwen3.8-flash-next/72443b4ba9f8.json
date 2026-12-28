@@ -1,0 +1,44 @@
+{
+  "submitter": "remulocosta",
+  "date": "2026-12-28",
+  "commit": "56db623673",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "AMD Radeon RX 9070 XT",
+      "vram_gib": 16,
+      "power_w": 304,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 13.7
+    },
+    {
+      "name": "AMD Radeon RX 9070 XT",
+      "vram_gib": 16,
+      "power_w": 340,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 13.9
+    }
+  ],
+  "ram_gib": 92,
+  "cpu": "11th Gen Intel Core i7-11700, 8 cores",
+  "ram_gbps": 46.4,
+  "os": "Linux",
+  "quant": "IQ4_XS",
+  "kv": "int8",
+  "prefill_16k_tps": 1742.9,
+  "prefill_64k_tps": 2834.2,
+  "decode_tps": 78.0,
+  "decode_conv_tps": 63.9,
+  "decode_struct_tps": 85.0,
+  "decode_prose_tps": 60.6,
+  "accept_conv_pct": 57.6,
+  "accept_struct_pct": 56.9,
+  "accept_prose_pct": 50.6,
+  "draft_len_conv": 1.9,
+  "draft_len_struct": 4.1,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8",
+  "notes": "PowerColor Reaper + XFX, each on PCIe 4.0 x8 (the 5.0 x16 above is the link inside the card), Z590 AORUS MASTER, 96 GB DDR4-3466, display on the iGPU, ROCm 10.2"
+}
