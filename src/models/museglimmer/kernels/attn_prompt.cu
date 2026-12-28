@@ -192,12 +192,13 @@ __global__ void __launch_bounds__(kHipThreads, 2) attn_prompt_hip_kernel(const P
 
     const auto load_tile = [&](int tile) {
         constexpr int per_row = HD / 8; // 16
-        constexpr int kItems = kHipKeys * per_row / kHipThreads; // 4
+        constexpr int kItems = kHipKeys * per_row / kHipThreads; // keys a thread: 2 with 8 warps, 4 with 4
         const int c0 = cell0(tile);
         const uint8_t* kbase_p = static_cast<const uint8_t*>(cache.k);
         const uint8_t* vbase_p = static_cast<const uint8_t*>(cache.v);
 #if defined(__gfx1200__) || defined(__gfx1201__)
-        // four keys in a row of one 8-dim piece: their values go out as 8 bytes a dim
+        // keys in a row of one 8-dim piece: their values go out two keys at a time, 4 bytes a dim
+        static_assert(kItems == 2 || kItems == 4, "the value stores take the keys in pairs");
         const int c = tid & 15, j0 = (tid >> 4) * kItems;
         uint4 vv[kItems];
 #pragma unroll
@@ -211,8 +212,10 @@ __global__ void __launch_bounds__(kHipThreads, 2) attn_prompt_hip_kernel(const P
         for (int e = 0; e < 8; ++e) {
             const uint32_t sel = (e & 1) ? 0x07060302u : 0x05040100u;
             const auto dims = [&](int u) { return reinterpret_cast<const uint32_t*>(&vv[u])[e >> 1]; };
-            *reinterpret_cast<uint2*>(Vt + hip_v_at(8 * c + e, j0 >> 3) + (j0 & 4)) =
-                make_uint2(__builtin_amdgcn_perm(dims(1), dims(0), sel), __builtin_amdgcn_perm(dims(3), dims(2), sel));
+#pragma unroll
+            for (int u = 0; u < kItems; u += 2)
+                *reinterpret_cast<uint32_t*>(Vt + hip_v_at(8 * c + e, j0 >> 3) + (j0 & 7) + u) =
+                    __builtin_amdgcn_perm(dims(u + 1), dims(u), sel);
         }
 #else
 #pragma unroll
