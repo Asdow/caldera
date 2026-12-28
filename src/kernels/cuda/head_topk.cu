@@ -725,7 +725,9 @@ __global__ void __launch_bounds__(256) draft_score_kernel(const uint16_t* __rest
                 acc = fmaf(q[2 * k], __uint_as_float(p << 16), acc);
                 acc = fmaf(q[2 * k + 1], __uint_as_float(p & 0xffff0000u), acc);
             }
-            acc = __reduce_add_sync(0xffffffffu, acc) * s;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+            acc *= s;
             if (lane == 0) {
                 y[(size_t) j * rows + pos] = acc;
                 if (!(acc < thr[j])) {
