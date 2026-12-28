@@ -18,6 +18,11 @@ namespace basalt::models::museglimmer::stq_detail {
 
 constexpr int kHad = 128;
 
+// RDNA 3 and 4 run the decode kernels on whole WMMA tiles (16 rows x 16 tokens, plain K order) instead of mma fragments
+#if defined(BASALT_HIP_GFX12) || defined(BASALT_HIP_GFX11)
+#define BASALT_HIP_STQ_WMMA 1
+#endif
+
 struct PairRow {
     uint32_t mult, rot, mask0, mask1;
 };
@@ -273,7 +278,7 @@ __device__ __forceinline__ void split128_hi(float v, float* smax, __half* hi, fl
     const float s = live ? __uint_as_float((uint32_t) (127 + 6 - ex) << 23) : 0.f;
     const size_t kt = (size_t) blk * 8u + (size_t) (tx >> 4);
     const size_t p = (((size_t) m * (size_t) (n >> 4) + kt) * (size_t) T + (size_t) t) * 16u +
-#if defined(BASALT_HIP_GFX12)
+#if defined(BASALT_HIP_STQ_WMMA)
                      (size_t) (tx & 15u);
 #else
                      (size_t) frag_pos((int) (tx & 15u));
@@ -313,31 +318,36 @@ __device__ __forceinline__ void split128_hi_t(float v, float* smax, __half* hi, 
     }
 }
 
-#if defined(BASALT_HIP_GFX12)
+#if defined(BASALT_HIP_STQ_WMMA)
 using RawWord = uint32_t __attribute__((ext_vector_type(4)));   // 16 trellis bytes in registers
+using WmmaAcc = float __attribute__((ext_vector_type(8)));
 
-__device__ __forceinline__ basalt::gpu::wmma_v8f16 wmma_pack_a_gfx12(const uint32_t (&af)[4]) {
-    return basalt::gpu::wmma_pack_a_m16k16_f16(af[0], af[1], af[2], af[3]);
+// A lane's part of a WMMA operand: RDNA 4 takes 8 of a row's 16 K in the lane's half of the wave, RDNA 3 all 16 in both halves.
+// A lane's eight results are the tile's rows wmma_row(l_h, 0 .. 7) at token l_r.
+#if defined(BASALT_HIP_GFX12)
+using WmmaOp = _Float16 __attribute__((ext_vector_type(8)));
+using WmmaTok = uint4;
+__device__ __forceinline__ int wmma_row(int l_h, int r) { return l_h * 8 + r; }
+__device__ __forceinline__ int wmma_tok_at(int l_h) { return l_h; }   // where in a token's 16 K the lane's part starts
+__device__ __forceinline__ WmmaTok wmma_tok(const uint4* __restrict__ p) { return __ldg(p); }
+__device__ __forceinline__ WmmaAcc wmma_mul(const WmmaOp& a, const WmmaOp& b, const WmmaAcc& c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
 }
-
-__device__ __forceinline__ basalt::gpu::wmma_v8f16 wmma_pack_a_lds_gfx12(const uint32_t (&af)[4],
-                                                                         uint32_t (*ap)[4], int lane) {
-    const int g = lane >> 2, s = lane & 3;
-    ap[g][s] = af[0];
-    ap[g + 8][s] = af[1];
-    ap[g + 16][s] = af[2];
-    ap[g + 24][s] = af[3];
-    __syncwarp();
-    const uint4 v = *reinterpret_cast<const uint4*>(ap[lane]);
-    basalt::gpu::wmma_v8f16 va;
-    __builtin_memcpy(&va, &v, 16);
-    __syncwarp();
-    return va;
+#else
+using WmmaOp = _Float16 __attribute__((ext_vector_type(16)));
+struct WmmaTok {
+    uint4 v[2];
+};
+__device__ __forceinline__ int wmma_row(int l_h, int r) { return 2 * r + l_h; }
+__device__ __forceinline__ int wmma_tok_at(int) { return 0; }
+__device__ __forceinline__ WmmaTok wmma_tok(const uint4* __restrict__ p) { return {{__ldg(p), __ldg(p + 1)}}; }
+__device__ __forceinline__ WmmaAcc wmma_mul(const WmmaOp& a, const WmmaOp& b, const WmmaAcc& c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 }
+#endif
 
-__device__ __forceinline__ void wmma_pack_a_pair_lds_gfx12(const uint32_t (&af0)[4], const uint32_t (&af1)[4],
-                                                           basalt::gpu::wmma_v8f16& va0, basalt::gpu::wmma_v8f16& va1,
-                                                           uint32_t (*ap)[32][4], int lane) {
+__device__ __forceinline__ void wmma_pack_a_pair_lds(const uint32_t (&af0)[4], const uint32_t (&af1)[4],
+                                                     WmmaOp& va0, WmmaOp& va1, uint32_t (*ap)[32][4], int lane) {
     const int g = lane >> 2, s = lane & 3;
     ap[0][g][s] = af0[0];
     ap[0][g + 8][s] = af0[1];
@@ -348,25 +358,26 @@ __device__ __forceinline__ void wmma_pack_a_pair_lds_gfx12(const uint32_t (&af0)
     ap[1][g + 16][s] = af1[2];
     ap[1][g + 24][s] = af1[3];
     __syncwarp();
+#if defined(BASALT_HIP_GFX12)
     const uint4 v0 = *reinterpret_cast<const uint4*>(ap[0][lane]);
     const uint4 v1 = *reinterpret_cast<const uint4*>(ap[1][lane]);
-    __builtin_memcpy(&va0, &v0, 16);
-    __builtin_memcpy(&va1, &v1, 16);
+#else
+    const int row = lane & 15;
+    const uint4 v0[2] = {*reinterpret_cast<const uint4*>(ap[0][row]), *reinterpret_cast<const uint4*>(ap[0][row + 16])};
+    const uint4 v1[2] = {*reinterpret_cast<const uint4*>(ap[1][row]), *reinterpret_cast<const uint4*>(ap[1][row + 16])};
+#endif
+    __builtin_memcpy(&va0, &v0, sizeof va0);
+    __builtin_memcpy(&va1, &v1, sizeof va1);
     __syncwarp();
 }
 
-__device__ __forceinline__ void wmma_accum_gfx12(basalt::gpu::wmma_v8f32& acc,
-                                                 const basalt::gpu::wmma_v8f16& va,
-                                                 const uint4& b_raw) {
-    basalt::gpu::wmma_v8f16 vb;
-    __builtin_memcpy(&vb, &b_raw, 16);
-    acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(va, vb, acc);
+__device__ __forceinline__ void wmma_accum(WmmaAcc& acc, const WmmaOp& va, const WmmaTok& b_raw) {
+    WmmaOp vb;
+    __builtin_memcpy(&vb, &b_raw, sizeof vb);
+    acc = wmma_mul(va, vb, acc);
 }
 
-__device__ __forceinline__ void fold_wmma_gfx12(float (&rh0)[8], float (&rh1)[8],
-                                                const basalt::gpu::wmma_v8f32& dh0,
-                                                const basalt::gpu::wmma_v8f32& dh1,
-                                                float s) {
+__device__ __forceinline__ void fold_wmma(float (&rh0)[8], float (&rh1)[8], const WmmaAcc& dh0, const WmmaAcc& dh1, float s) {
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
         rh0[r] = fmaf(dh0[r], s, rh0[r]);

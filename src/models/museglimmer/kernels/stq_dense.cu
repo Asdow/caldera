@@ -135,7 +135,7 @@ __global__ void __launch_bounds__(kHad) stq_dense_in_kernel(const void* x, bool 
 template<class Policy>
 __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, int warp, int lane,
                                          float (*part)[kDecodeWarps][8][16], uint32_t (*wsmem)[kDecodeStages][256]
-#if defined(BASALT_HIP_GFX12)
+#if defined(BASALT_HIP_STQ_WMMA)
                                          , uint32_t (*apack)[2][32][4]
 #endif
                                          ) {
@@ -149,13 +149,13 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
     const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
 
-#if defined(BASALT_HIP_GFX12)
+#if defined(BASALT_HIP_STQ_WMMA)
     bk::pdl_wait();
     const int l_r = lane & 15, l_h = lane >> 4;
     const int t_act = min(l_r, a.T - 1);
     const int kt_stride = a.T * 2;  // uint4 units (16 halfs = 2 uint4s per token)
     const uint4* __restrict__ xh =
-        (const uint4*) a.hi + ((size_t) m * (size_t) kt_n * (size_t) a.T + (size_t) t_act) * 2u + l_h;
+        (const uint4*) a.hi + ((size_t) m * (size_t) kt_n * (size_t) a.T + (size_t) t_act) * 2u + wmma_tok_at(l_h);
     const float* __restrict__ inv_m = a.inv + (size_t) m * (size_t) nb * (size_t) a.T;
 
     float rh0[8] = {};
@@ -177,17 +177,17 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
         RawWord p0 = half_word(2 * b0, q0), p1 = half_word(2 * b0, q1);
 #pragma unroll 1
         for (int b = b0; b < b1; ++b) {
-            basalt::gpu::wmma_v8f32 dh0 = {0, 0, 0, 0, 0, 0, 0, 0};
-            basalt::gpu::wmma_v8f32 dh1 = {0, 0, 0, 0, 0, 0, 0, 0};
+            WmmaAcc dh0 = {0, 0, 0, 0, 0, 0, 0, 0};
+            WmmaAcc dh1 = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll 1
             for (int half = 0; half < 2; ++half) {
                 store_half(p0, p1);
                 const int next = min(2 * b + half + 1, 2 * b1 - 1);
                 p0 = half_word(next, q0), p1 = half_word(next, q1);
                 const uint4* xh_h = xh + (size_t) (8 * b + 4 * half) * (size_t) kt_stride;
-                uint4 h[4];
+                WmmaTok h[4];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) h[i] = __ldg(xh_h + i * kt_stride);
+                for (int i = 0; i < 4; ++i) h[i] = wmma_tok(xh_h + i * kt_stride);
                 const uint32_t* cur = wsmem[warp][0];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
@@ -200,23 +200,22 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
                     for (int j = 0; j < LW::NW; ++j) w1[j] = t1[lw.idx[j]];
                     Policy::frag(lw, w0, pp, af0);
                     Policy::frag(lw, w1, pp, af1);
-                    basalt::gpu::wmma_v8f16 va0, va1;
-                    wmma_pack_a_pair_lds_gfx12(af0, af1, va0, va1, apack[warp], lane);
-                    wmma_accum_gfx12(dh0, va0, h[i]);
-                    wmma_accum_gfx12(dh1, va1, h[i]);
+                    WmmaOp va0, va1;
+                    wmma_pack_a_pair_lds(af0, af1, va0, va1, apack[warp], lane);
+                    wmma_accum(dh0, va0, h[i]);
+                    wmma_accum(dh1, va1, h[i]);
                 }
             }
             const float* inv_b = inv_m + (size_t) b * (size_t) a.T;
-            fold_wmma_gfx12(rh0, rh1, dh0, dh1, __ldg(inv_b + t_act));
+            fold_wmma(rh0, rh1, dh0, dh1, __ldg(inv_b + t_act));
         }
     }
     bk::pdl_launch_dependents();
     if (l_r < a.T) {
-        const int rbase = l_h * 8;
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            part[0][warp][l_r][rbase + r] = rh0[r];
-            part[1][warp][l_r][rbase + r] = rh1[r];
+            part[0][warp][l_r][wmma_row(l_h, r)] = rh0[r];
+            part[1][warp][l_r][wmma_row(l_h, r)] = rh1[r];
         }
     }
 #else
@@ -312,8 +311,8 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
 template<class Policy>
 __global__ void __launch_bounds__(32 * kDecodeWarps, 6) stq_dense_t8_kernel(DenseRowsArgs a) {
     __shared__ float part[2][kDecodeWarps][8][16];        // 4 KiB
-    alignas(16) __shared__ uint32_t wsmem[kDecodeWarps][kDecodeStages][256];   // 8 KiB (RDNA 4: 4 KiB)
-#if defined(BASALT_HIP_GFX12)
+    alignas(16) __shared__ uint32_t wsmem[kDecodeWarps][kDecodeStages][256];   // 8 KiB (RDNA 3, 4: 4 KiB)
+#if defined(BASALT_HIP_STQ_WMMA)
     alignas(16) __shared__ uint32_t apack[kDecodeWarps][2][32][4];  // 4 KiB
     t8_stage<Policy>(a, blockIdx.x, threadIdx.x >> 5, threadIdx.x & 31, part, wsmem, apack);
 #else
