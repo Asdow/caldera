@@ -6,7 +6,6 @@
 #include "basalt/gpu/runtime.hpp"
 #include "basalt/kernels/i8p.cuh"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 
 #include <cstdint>
 
@@ -18,8 +17,8 @@ constexpr int kCols = 8;            // the widest window the warp-a-row kernels 
 constexpr int VHIST = 1024;         // bins per column of the disjoint-chunk maximum histogram
 constexpr float VBIN = 8.0f;        // bins per logit unit, centred on zero
 constexpr int VTARGET = 2048;       // target disjoint warp-chunk maxima in the histogram (independent of SM count)
-// gfx11: a code's low nibble is spread evenly over 0..15 and does not depend on the activations (measured over the pack's
-// 248320 rows: std 4.61, 5.93 in the widest row), so its share of a row's sum is 7.5 sum x with a spread of 4.61 |x|_2.
+// gfx11: a code's low nibble is spread evenly over 0..15 and does not depend on the activations (measured across full
+// vocabulary rows: std 4.61, 5.93 in the widest row), so its share of a row's sum is 7.5 sum x with a spread of 4.61 |x|_2.
 // On recorded windows that share over the spread is a unit normal (std 1.000, 5.5 the largest of 4e7).
 // The screen's edges are that mean -+ 7 such spreads (a row of the list is lost once in 1e12) in place of the whole span
 // 0..15 sum |x|, which keeps nearly every row of a 2048-wide head.
