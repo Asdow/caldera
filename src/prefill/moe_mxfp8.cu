@@ -1108,6 +1108,269 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx12_128_kernel(Pr
 #endif
 }
 
+// Native gfx11 BF16 WMMA MoE MXFP8 kernel:
+// - 256 threads = 8 warps (2x4 over M x N: 32 tokens/warp, 16 SwiGLU ch or 32 Down ch per warp)
+// - BM=64 tokens (half of a 128-row plan_blocks block), BN_W=128, BK=64
+// - 24,832 B LDS <= 32 KiB -> 2 WGs/CU; E4M3 * scale -> BF16 on LDS store
+template <bool Swiglu>
+__global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx11_128_kernel(Product p) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+    const int64_t blk_id = (int64_t) blockIdx.y >> 1;
+    const int half_m = (int)(blockIdx.y & 1);
+    const int64_t total_blks = p.blk_off[p.n];
+    if (blk_id >= total_blks) return;
+
+    int lo = 0, hi = p.n - 1;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) >> 1;
+        if (p.blk_off[mid] <= blk_id) lo = mid;
+        else hi = mid - 1;
+    }
+    const int e = lo;
+    const int32_t r0 = p.bounds[e], r1 = p.bounds[e + 1];
+    const int32_t local_blk = (int32_t)(blk_id - p.blk_off[e]);
+    const int32_t row_base = r0 + local_blk * 128 + half_m * 64;
+    const int32_t tile_rows = min(64, r1 - row_base);
+    if (tile_rows <= 0) return;
+
+    const int64_t out_cols = Swiglu ? (p.w_rows / 2) : p.w_rows;
+    const int64_t n0 = (int64_t) blockIdx.x * (Swiglu ? 64 : 128);
+    const uintptr_t blob_u = p.blobs ? (uintptr_t) p.blobs[e] : (uintptr_t)(p.base + (size_t) e * p.stride);
+    MXGBytePtr w = reinterpret_cast<MXGBytePtr>(blob_u + p.w_off);
+    const int64_t row_bytes = (p.w_cols / 128) * 132;
+    const int64_t n_sub64 = p.w_cols / 64;
+    const auto* a_codes = static_cast<const uint8_t*>(p.act);
+    const auto* a_scales = a_codes + scale_off(p.act_rows, p.w_cols);
+    const int64_t nb = p.w_cols / 32;
+
+    alignas(16) __shared__ uint4 sa[64][8];
+    alignas(16) __shared__ uint4 sw[128][8];
+    alignas(16) __shared__ int32_t s_arow[64];
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = warp >> 2;
+    const int wn = warp & 3;
+    const int l_row = lane & 15;
+    const int half = lane >> 4;
+    const int d_col = lane & 15;
+
+    if (tid < 64) {
+        s_arow[tid] = (tid < tile_rows)
+                          ? (p.ids ? p.ids[row_base + tid] : (row_base + tid))
+                          : -1;
+    }
+    __syncthreads();
+
+    const int a_lr0 = tid >> 2;
+    const int a_lr1 = 64 + a_lr0;
+    const int q4 = tid & 3;
+    const int s0 = (2 * q4) ^ (a_lr0 & 7);
+    const int s1 = (2 * q4 + 1) ^ (a_lr0 & 7);
+    const int32_t arow0 = s_arow[a_lr0];
+
+    int64_t w_row0, w_row1;
+    bool w_ok0, w_ok1;
+    if constexpr (Swiglu) {
+        const int64_t ch = n0 + a_lr0;
+        w_ok0 = ch < out_cols;
+        w_row0 = ch;
+        w_ok1 = w_ok0;
+        w_row1 = out_cols + ch;
+    } else {
+        w_row0 = n0 + a_lr0;
+        w_ok0 = w_row0 < out_cols;
+        w_row1 = n0 + 64 + a_lr0;
+        w_ok1 = w_row1 < out_cols;
+    }
+    MXGBytePtr wp0 = w_ok0 ? (w + w_row0 * row_bytes) : nullptr;
+    MXGBytePtr wp1 = w_ok1 ? (w + w_row1 * row_bytes) : nullptr;
+
+    auto prefetch_step = [&](int64_t sb, uint4& pa0, float& sa_sc, uint4& pw0, float& sw_sc0, uint4& pw1, float& sw_sc1) {
+        if (arow0 >= 0) {
+            pa0 = *reinterpret_cast<const uint4*>(a_codes + (int64_t) arow0 * p.w_cols + sb * 64 + q4 * 16);
+            sa_sc = ue8m0_to_f32_x256(a_scales[(int64_t) arow0 * nb + sb * 2 + (q4 >> 1)]);
+        } else {
+            pa0 = make_uint4(0u, 0u, 0u, 0u);
+            sa_sc = 0.0f;
+        }
+        const int64_t blk_off = (sb >> 1) * 132;
+        const int64_t half_k = sb & 1;
+        const int64_t q_off = blk_off + 4 + half_k * 64 + q4 * 16;
+        const int64_t s_off = blk_off + half_k * 2 + (q4 >> 1);
+        if (wp0) {
+            MXGU32Ptr qp = reinterpret_cast<MXGU32Ptr>(wp0 + q_off);
+            pw0 = make_uint4(qp[0], qp[1], qp[2], qp[3]);
+            sw_sc0 = ue8m0_to_f32_x256(wp0[s_off]);
+        } else {
+            pw0 = make_uint4(0u, 0u, 0u, 0u);
+            sw_sc0 = 0.0f;
+        }
+        if (wp1) {
+            MXGU32Ptr qp = reinterpret_cast<MXGU32Ptr>(wp1 + q_off);
+            pw1 = make_uint4(qp[0], qp[1], qp[2], qp[3]);
+            sw_sc1 = ue8m0_to_f32_x256(wp1[s_off]);
+        } else {
+            pw1 = make_uint4(0u, 0u, 0u, 0u);
+            sw_sc1 = 0.0f;
+        }
+    };
+
+    auto store_scaled_bf16 = [&](uint4(&row_arr)[8], const uint4& u, float sc) {
+        row_arr[s0] = make_uint4(
+            pack_2x_e4m3_scaled_bf16(u.x, 0x010C000Cu, sc),
+            pack_2x_e4m3_scaled_bf16(u.x, 0x030C020Cu, sc),
+            pack_2x_e4m3_scaled_bf16(u.y, 0x010C000Cu, sc),
+            pack_2x_e4m3_scaled_bf16(u.y, 0x030C020Cu, sc));
+        row_arr[s1] = make_uint4(
+            pack_2x_e4m3_scaled_bf16(u.z, 0x010C000Cu, sc),
+            pack_2x_e4m3_scaled_bf16(u.z, 0x030C020Cu, sc),
+            pack_2x_e4m3_scaled_bf16(u.w, 0x010C000Cu, sc),
+            pack_2x_e4m3_scaled_bf16(u.w, 0x030C020Cu, sc));
+    };
+
+    v8f32 acc[2][2];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni)
+            acc[mi][ni] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    uint4 pa0, pw0, pw1;
+    float sa_sc = 0.0f, sw_sc0 = 0.0f, sw_sc1 = 0.0f;
+    if (n_sub64 > 0) prefetch_step(0, pa0, sa_sc, pw0, sw_sc0, pw1, sw_sc1);
+
+#pragma unroll 1
+    for (int64_t sb = 0; sb < n_sub64; ++sb) {
+        store_scaled_bf16(sa[a_lr0], pa0, sa_sc);
+        store_scaled_bf16(sw[a_lr0], pw0, sw_sc0);
+        store_scaled_bf16(sw[a_lr1], pw1, sw_sc1);
+        __syncthreads();
+        if (sb + 1 < n_sub64) {
+            prefetch_step(sb + 1, pa0, sa_sc, pw0, sw_sc0, pw1, sw_sc1);
+        }
+
+        const int ma0 = wm * 32 + 0 + l_row;
+        const int ma1 = wm * 32 + 16 + l_row;
+        const int wr0 = Swiglu ? (wn * 16) : (wn * 32 + 0);
+        const int wr1 = Swiglu ? (64 + wn * 16) : (wn * 32 + 16);
+        auto load_bf16_frag = [&](const uint4* row_u4, int ks, int row_id) -> v16bf16 {
+            const int swz = row_id & 7;
+            const uint4 v[2] = {row_u4[(2 * ks) ^ swz], row_u4[(2 * ks + 1) ^ swz]};
+            v16bf16 f;
+            __builtin_memcpy(&f, v, 32);
+            return f;
+        };
+#pragma unroll 1
+        for (int ks = 0; ks < 4; ++ks) {
+            const v16bf16 a0 = load_bf16_frag(sa[ma0], ks, ma0);
+            const v16bf16 a1 = load_bf16_frag(sa[ma1], ks, ma1);
+            const v16bf16 b0 = load_bf16_frag(sw[wr0 + l_row], ks, wr0 + l_row);
+            const v16bf16 b1 = load_bf16_frag(sw[wr1 + l_row], ks, wr1 + l_row);
+            acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, acc[0][0]);
+            acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b0, acc[1][0]);
+            acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b1, acc[0][1]);
+            acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, acc[1][1]);
+        }
+        if (sb + 1 < n_sub64) __syncthreads();
+    }
+
+    if constexpr (Swiglu) {
+        if (p.dst_mx_act) {
+            // Note: wn=0,1 share [n0, n0+32) and wn=2,3 share [n0+32, n0+64) for 32-col MXFP8 scale blocks.
+            // Store SwiGLU values into sw as float[64][64] so each row's 32-col block can be quantized cleanly.
+            __syncthreads();
+            float(*s_out)[64] = reinterpret_cast<float(*)[64]>(sw);
+            const int64_t oc_local = wn * 16 + d_col;
+            if (n0 + oc_local < out_cols) {
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int lr = wm * 32 + mi * 16 + half + 2 * i;
+                        if (lr < tile_rows) {
+                            s_out[lr][oc_local] = eval_mxfp8_swiglu(
+                                acc[mi][0][i], acc[mi][1][i], p.gelu, p.gate_softcap, p.up_softcap);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            auto* mx_codes = static_cast<uint8_t*>(p.dst_mx_act);
+            auto* mx_scales = mx_codes + scale_off(p.dst_mx_rows, out_cols);
+            const int64_t mx_nb = out_cols / 32;
+            const int lr = tid >> 2;
+            if (lr < tile_rows) {
+                const int q32 = (tid >> 1) & 1;
+                const int sub16 = tid & 1;
+                const int64_t col0 = n0 + q32 * 32;
+                if (col0 < out_cols) {
+                    const int64_t oc0 = col0 + sub16 * 16;
+                    float vals[16];
+                    float amax = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        const float v = (oc0 + j < out_cols) ? s_out[lr][q32 * 32 + sub16 * 16 + j] : 0.0f;
+                        vals[j] = v;
+                        amax = fmaxf(amax, fabsf(v));
+                    }
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                    const int32_t row = row_base + lr;
+                    const int64_t dr = p.dst_ids ? (int64_t) p.dst_ids[row] : (int64_t) row;
+                    const uint8_t sc_out = f32_to_ue8m0(amax);
+                    const float inv = (amax > 0.0f) ? (1.0f / ue8m0_to_f32(sc_out)) : 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        if (oc0 + j < out_cols) mx_codes[dr * out_cols + oc0 + j] = f32_to_e4m3(vals[j] * inv);
+                    }
+                    if (sub16 == 0) mx_scales[dr * mx_nb + (col0 >> 5)] = sc_out;
+                }
+            }
+        } else {
+            const int64_t oc = n0 + wn * 16 + d_col;
+            if (oc < out_cols) {
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int lr = wm * 32 + mi * 16 + half + 2 * i;
+                        if (lr >= tile_rows) continue;
+                        const int32_t row = row_base + lr;
+                        const int64_t dr = p.dst_ids ? (int64_t) p.dst_ids[row] : (int64_t) row;
+                        const float v = eval_mxfp8_swiglu(acc[mi][0][i], acc[mi][1][i], p.gelu, p.gate_softcap, p.up_softcap);
+                        if (p.dst_f16) p.dst_f16[dr * p.ld_dst + oc] = basalt::kernels::f16_from_f32(v);
+                        else p.dst[dr * p.ld_dst + oc] = v;
+                    }
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int nj = 0; nj < 2; ++nj) {
+            const int64_t oc = n0 + wn * 32 + nj * 16 + d_col;
+            if (oc >= out_cols) continue;
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int lr = wm * 32 + mi * 16 + half + 2 * i;
+                    if (lr >= tile_rows) continue;
+                    const int32_t row = row_base + lr;
+                    const int64_t dr = p.dst_ids ? (int64_t) p.dst_ids[row] : (int64_t) row;
+                    const float v = acc[mi][nj][i];
+                    if (p.dst_f16) p.dst_f16[dr * p.ld_dst + oc] = basalt::kernels::f16_from_f32(v);
+                    else p.dst[dr * p.ld_dst + oc] = v;
+                }
+            }
+        }
+    }
+#else
+    (void) p;
+#endif
+}
+
 // Native gfx12 FP8 WMMA kernel for the plain product of MXFP4 weights (W4A8) and for the squared-ReLU MXFP8 epilogue of
 // MXFP4 and MXFP8 weights:
 // - 128 threads = 4 warps, each 32 tokens x 32 weight rows; BM=32 tokens (3 or 4 tiles a block), BN=128, BK=64
@@ -1862,6 +2125,16 @@ void run(const Product& p, void* stream) {
                 dim3 grid((unsigned)((out_cols + 127) / 128), (unsigned)(p.blocks * 2));
                 moe_mxfp8_run_wmma_gfx12_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(p);
             }
+        }
+        return;
+    }
+    if (is_gfx11_device() && (p.w_cols & 63) == 0) {
+        if (p.swiglu) {
+            dim3 grid((unsigned)((out_cols + 63) / 64), (unsigned)(p.blocks * 2));
+            moe_mxfp8_run_wmma_gfx11_128_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(p);
+        } else {
+            dim3 grid((unsigned)((out_cols + 127) / 128), (unsigned)(p.blocks * 2));
+            moe_mxfp8_run_wmma_gfx11_128_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(p);
         }
         return;
     }
