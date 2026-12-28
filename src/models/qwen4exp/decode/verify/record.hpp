@@ -63,12 +63,13 @@ struct Verifier::WindowRecorder {
     // (the fused read is built for Flash-Next's widths only)
     // the fused read: Flash-Next's widths, and the 2048-wide shape's build of it (no router there)
 #if defined(BASALT_BACKEND_HIP)
+    // Keep Flash-Next verify windows on the unfused read until the HIP fused read beats it in end-to-end verify windows
+    // (the drafter keeps dec_draft_hcf() enabled in decode/mtp/forward.cpp).
     const bool dec_hc = kernels::hc_fused_supported() && !g.dense() &&
-                        ((basalt::models::qwen4exp::shape_is_flash() && N == 2560) ||
-                         (basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape &&
-                          N == 2048 &&
-                          LayerView(wt, v_.lb_).get("hc_attn_down.weight") != nullptr &&
-                          kernels::hc_fp8_mix_has(LayerView(wt, v_.lb_).get("hc_attn_down.weight")->data)));
+                        basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape &&
+                        N == 2048 &&
+                        LayerView(wt, v_.lb_).get("hc_attn_down.weight") != nullptr &&
+                        kernels::hc_fp8_mix_has(LayerView(wt, v_.lb_).get("hc_attn_down.weight")->data);
 #else
     const bool dec_hc = kernels::hc_fused_supported() && !g.dense() &&
                         (basalt::models::qwen4exp::shape_is_flash() ||
