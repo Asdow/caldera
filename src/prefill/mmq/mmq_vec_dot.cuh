@@ -193,6 +193,115 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_wmma(
 }
 
 template <ggml_type type, int J, bool fallback>
+static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q2_K_q8_1_wmma(
+    const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+    constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+    constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
+    constexpr int ntx           = rows_per_warp / 16;
+
+    const int lane = threadIdx.x;
+    const int l16  = lane & 15;
+    const int lh   = lane >> 4;
+
+    y += (threadIdx.y % ntx) * (16 * MMQ_TILE_Y_K);
+
+    const int   * x_qs = (const int   *) x;
+    const half2 * x_dm = (const half2 *) x_qs + 2 * MMQ_TILE_NE_K;
+    const int   * y_qs = (const int   *) y + 4;
+    const half2 * y_ds = (const half2 *) y;
+
+    const int i0 = (threadIdx.y / ntx) * rows_per_warp;
+
+#pragma unroll 1
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
+        const int k0 = k00 + k01;
+        half2 dm0A[ntx][8], dm1A[ntx][8];
+#if defined(BASALT_MMQ_HIP_GFX12)
+        mmq_v2i32 va0[ntx], va1[ntx];
+#else
+        mmq_v4i32 va0[ntx], va1[ntx];
+#endif
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+            const int * xp = x_qs + (i0 + n * 16 + l16) * sram_stride + k0;
+#if defined(BASALT_MMQ_HIP_GFX12)
+            va0[n] = {xp[lh * 2 + 0], xp[lh * 2 + 1]};
+            va1[n] = {xp[4 + lh * 2 + 0], xp[4 + lh * 2 + 1]};
+#else
+            va0[n] = {xp[0], xp[1], xp[2], xp[3]};
+            va1[n] = {xp[4], xp[5], xp[6], xp[7]};
+#endif
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+#if defined(BASALT_MMQ_HIP_GFX12)
+                const int i = i0 + n * 16 + lh * 8 + r;
+#else
+                const int i = i0 + n * 16 + lh + 2 * r;
+#endif
+                dm0A[n][r] = x_dm[i * sram_stride + (k0 + 0) / (QI8_1 / 2)];
+                dm1A[n][r] = x_dm[i * sram_stride + (k0 + 4) / (QI8_1 / 2)];
+            }
+        }
+
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += ntx * 16) {
+            const int * yp = y_qs + (j0 + l16) * MMQ_TILE_Y_K + k01;
+            const half2 dB_h2 = y_ds[(j0 + l16) * MMQ_TILE_Y_K];
+            const float dB = (k01 < MMQ_TILE_NE_K / 2) ? __low2float(dB_h2) : __high2float(dB_h2);
+#if defined(BASALT_MMQ_HIP_GFX12)
+            const mmq_v2i32 vb0 = {yp[lh * 2 + 0], yp[lh * 2 + 1]};
+            const mmq_v2i32 vb1 = {yp[4 + lh * 2 + 0], yp[4 + lh * 2 + 1]};
+#else
+            const mmq_v4i32 vb0 = {yp[0], yp[1], yp[2], yp[3]};
+            const mmq_v4i32 vb1 = {yp[4], yp[5], yp[6], yp[7]};
+#endif
+            mmq_v8i32 cm0 = {0, 0, 0, 0, 0, 0, 0, 0};
+            mmq_v8i32 cm1 = {0, 0, 0, 0, 0, 0, 0, 0};
+            float2 sB = make_float2(0.0f, 0.0f);
+            if (k01 >= MMQ_TILE_NE_K * 3 / 4) {
+#if defined(BASALT_MMQ_HIP_GFX12)
+                const mmq_v2i32 va_ones = {0x01010101, 0x01010101};
+                cm0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, va_ones, true, vb0, cm0, false);
+                cm1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, va_ones, true, vb1, cm1, false);
+#else
+                const mmq_v4i32 va_ones = {0x01010101, 0x01010101, 0x01010101, 0x01010101};
+                cm0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, va_ones, true, vb0, cm0, false);
+                cm1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, va_ones, true, vb1, cm1, false);
+#endif
+            } else {
+                sB = __half22float2(y_ds[(j0 + l16) * MMQ_TILE_Y_K + 1 + k01 / QI8_1]);
+            }
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                mmq_v8i32 ci0 = {0, 0, 0, 0, 0, 0, 0, 0};
+                mmq_v8i32 ci1 = {0, 0, 0, 0, 0, 0, 0, 0};
+#if defined(BASALT_MMQ_HIP_GFX12)
+                ci0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, va0[n], true, vb0, ci0, false);
+                ci1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, va1[n], true, vb1, ci1, false);
+#else
+                ci0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, va0[n], true, vb0, ci0, false);
+                ci1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, va1[n], true, vb1, ci1, false);
+#endif
+                float * sp = sum + ((j0 / 16) + n) * 8;
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const float2 dm0 = __half22float2(dm0A[n][r]);
+                    const float2 dm1 = __half22float2(dm1A[n][r]);
+                    float tmp = (float) ci0[r] * dm0.x + (float) ci1[r] * dm1.x;
+                    if (k01 >= MMQ_TILE_NE_K * 3 / 4) {
+                        tmp -= (float) cm0[r] * dm0.y + (float) cm1[r] * dm1.y;
+                        sp[r] += dB * tmp;
+                    } else {
+                        sp[r] += dB * tmp - (dm0.y * sB.x + dm1.y * sB.y);
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+template <ggml_type type, int J, bool fallback>
 static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_wmma(
     const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
     constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback);

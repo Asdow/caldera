@@ -348,6 +348,14 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                 ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<type, J, fallback>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         case GGML_TYPE_Q2_K:
+#if defined(BASALT_MMQ_HIP_WMMA)
+            if constexpr (J % ((ggml_cuda_mmq_get_rows_per_warp(type, J, fallback) / 16) * 16) == 0) {
+                return ggml_cuda_mmq_util_funcs(
+                    ggml_cuda_mmq_load_tiles_q2_K<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q2_K_q8_1_wmma<type, J, fallback>,
+                    ggml_cuda_mmq_write_back_wmma<type, J, fallback>);
+            }
+#endif
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_q2_K<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q2_K_q8_1_mma<type, J, fallback>,
