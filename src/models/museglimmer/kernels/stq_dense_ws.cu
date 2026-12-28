@@ -51,7 +51,7 @@ struct DynWsPolicy {
 
 template<int T_MAX>
 union Ws4Smem {
-#if defined(BASALT_HIP_GFX12)
+#if defined(BASALT_HIP_STQ_WMMA)
     struct {   // 8 KiB (live during the K-loop): a half's trellis and the tiles' operands
         uint32_t wsmem[kDecodeWarps][256];
         uint32_t apack[kDecodeWarps][2][32][4];
@@ -76,12 +76,12 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
     const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
 
-#if defined(BASALT_HIP_GFX12)
+#if defined(BASALT_HIP_STQ_WMMA)
     constexpr int NG = G_MAX / 2;
     bk::pdl_wait();
     const int l_r = lane & 15, l_h = lane >> 4;
     const int kt_stride = a.T * 2;  // uint4 units (16 halfs = 2 uint4s per token)
-    const uint4* __restrict__ hi_m = (const uint4*) a.hi + (size_t) m * (size_t) kt_n * (size_t) kt_stride + l_h;
+    const uint4* __restrict__ hi_m = (const uint4*) a.hi + (size_t) m * (size_t) kt_n * (size_t) kt_stride + wmma_tok_at(l_h);
     const float* __restrict__ inv_m = a.inv + (size_t) m * (size_t) nb * (size_t) a.T;
     int t_off[NG], t_tok[NG];
 #pragma unroll
@@ -109,8 +109,8 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
         RawWord p0 = half_word(2 * b0, q0), p1 = half_word(2 * b0, q1);
 #pragma unroll 1
         for (int b = b0; b < b1; ++b) {
-            basalt::gpu::wmma_v8f32 dh0[NG];
-            basalt::gpu::wmma_v8f32 dh1[NG];
+            WmmaAcc dh0[NG];
+            WmmaAcc dh1[NG];
 #pragma unroll
             for (int g = 0; g < NG; ++g) {
                 dh0[g] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -125,9 +125,9 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
                 const uint4* xh_i = hi_m + (size_t) (8 * b + 4 * half) * (size_t) kt_stride;
 #pragma unroll 1
                 for (int i = 0; i < 4; ++i) {
-                    uint4 hv[NG];
+                    WmmaTok hv[NG];
 #pragma unroll
-                    for (int g = 0; g < NG; ++g) hv[g] = __ldg(xh_i + t_off[g]);
+                    for (int g = 0; g < NG; ++g) hv[g] = wmma_tok(xh_i + t_off[g]);
                     xh_i += kt_stride;
                     const uint32_t* t0 = cur + i * n;
                     const uint32_t* t1 = t0 + W;
@@ -138,31 +138,30 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
                     for (int j = 0; j < LW::NW; ++j) w1[j] = t1[lw.idx[j]];
                     Policy::frag(lw, w0, pp, af0);
                     Policy::frag(lw, w1, pp, af1);
-                    basalt::gpu::wmma_v8f16 va0, va1;
-                    wmma_pack_a_pair_lds_gfx12(af0, af1, va0, va1, sm.apack[warp], lane);
+                    WmmaOp va0, va1;
+                    wmma_pack_a_pair_lds(af0, af1, va0, va1, sm.apack[warp], lane);
 #pragma unroll
-                    for (int g = 0; g < NG; ++g) wmma_accum_gfx12(dh0[g], va0, hv[g]);
+                    for (int g = 0; g < NG; ++g) wmma_accum(dh0[g], va0, hv[g]);
 #pragma unroll
-                    for (int g = 0; g < NG; ++g) wmma_accum_gfx12(dh1[g], va1, hv[g]);
+                    for (int g = 0; g < NG; ++g) wmma_accum(dh1[g], va1, hv[g]);
                 }
             }
             const float* inv_b = inv_m + (size_t) b * (size_t) a.T;
 #pragma unroll
-            for (int g = 0; g < NG; ++g) fold_wmma_gfx12(rh0[g], rh1[g], dh0[g], dh1[g], __ldg(inv_b + t_tok[g]));
+            for (int g = 0; g < NG; ++g) fold_wmma(rh0[g], rh1[g], dh0[g], dh1[g], __ldg(inv_b + t_tok[g]));
         }
     }
     bk::pdl_launch_dependents();
     __syncthreads();
     const int n_tok = min(T_MAX, a.T - tok0);
-    const int rbase = l_h * 8;
 #pragma unroll
     for (int g = 0; g < NG; ++g) {
         const int lc = 16 * g + l_r;
         if (lc < n_tok) {
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
-                sm.part[0][warp][lc][rbase + r] = rh0[g][r];
-                sm.part[1][warp][lc][rbase + r] = rh1[g][r];
+                sm.part[0][warp][lc][wmma_row(l_h, r)] = rh0[g][r];
+                sm.part[1][warp][lc][wmma_row(l_h, r)] = rh1[g][r];
             }
         }
     }
