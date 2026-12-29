@@ -84,7 +84,7 @@ class Checkpoint:
                 self.t[k] = (p, base + a, v["dtype"], list(v["shape"]), b - a)
                 if p in self.shards:
                     self.order.append(k)
-                elif not SKIP.match(k):
+                elif not SKIP.match(k) and not p.name.startswith("model-frozen-shared-kv."):
                     raise S.ConvertError(f"{p.name} is not a model-NNNNN-of-NNNNN shard and holds {k}, which would be "
                                          "dropped; only the n-gram table, drafter and vision tensors may live there")
 
