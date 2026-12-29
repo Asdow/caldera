@@ -71,6 +71,25 @@ def pad_to(n: int, m: int = PAD) -> int:
     return (n + m - 1) // m * m
 
 
+def kv_sources(tc: dict) -> list[int]:
+    """Per layer, the layer whose keys and values it reads: itself, or from `num_hidden_layers - num_kv_shared_layers` on
+    the last layer of its kind before that one (transformers' kv_sharing_modes: that layer stores, the later ones reuse)."""
+    n = int(tc["num_hidden_layers"])
+    shared = int(tc.get("num_kv_shared_layers") or 0)
+    kinds = list(tc["layer_types"])
+    if not 0 <= shared < n:
+        raise S.ConvertError(f"config.json: num_kv_shared_layers = {shared}; the engine runs 0 to {n - 1}")
+    first = n - shared
+    src = list(range(first))
+    for l in range(first, n):
+        owners = [i for i in range(first) if kinds[i] == kinds[l]]
+        if not owners:
+            raise S.ConvertError(f"config.json: layer {l} reads the keys of a {kinds[l]} layer before layer {first}, "
+                                 "and there is none")
+        src.append(owners[-1])
+    return src
+
+
 class Tensor:
     def __init__(self, name, form, src, how, ne, extra=None):
         self.name, self.form, self.src, self.how, self.ne, self.extra = name, form, src, how, ne, extra or {}
@@ -92,8 +111,7 @@ class Plan:
         if mt not in MODEL_TYPES or tc.get("model_type") != MODEL_TYPES[mt]:
             raise S.ConvertError(f"config.json: model_type {mt} / {tc.get('model_type')}, expected one of "
                                  + ", ".join(f"{a} / {b}" for a, b in MODEL_TYPES.items()))
-        for k, want in (("attention_bias", False), ("hidden_size_per_layer_input", 0), ("num_kv_shared_layers", 0),
-                        ("use_double_wide_mlp", False), ("hidden_activation", "gelu_pytorch_tanh"),
+        for k, want in (("attention_bias", False), ("use_double_wide_mlp", False), ("hidden_activation", "gelu_pytorch_tanh"),
                         ("tie_word_embeddings", True)):
             if tc.get(k, want) != want:
                 raise S.ConvertError(f"config.json: {k} = {tc.get(k)!r}; the engine runs {want!r}")
@@ -109,7 +127,14 @@ class Plan:
         self.kinds = list(tc["layer_types"])
         self.moe = bool(tc.get("enable_moe_block"))
         self.kev = bool(tc.get("attention_k_eq_v"))
+        self.kv_src = kv_sources(tc)
+        self.n_ple = int(tc.get("hidden_size_per_layer_input") or 0)
+        if self.n_ple and (self.n_ple % PAD or tc.get("vocab_size_per_layer_input", self.n_vocab) != self.n_vocab):
+            raise S.ConvertError(f"config.json: per-layer inputs of {self.n_ple} values over a vocabulary of "
+                                 f"{tc.get('vocab_size_per_layer_input')}; the engine runs multiples of {PAD} over the "
+                                 f"model's vocabulary of {self.n_vocab}")
         self.tensors: dict[str, Tensor] = {}
+        self.unread: set[str] = set()   # checkpoint tensors the pack leaves out: a sharing layer's key and value weights
         P = TEXT
         self._f32("token_embd.weight", P + "embed_tokens.weight", [self.h, self.n_vocab], form="BF16")
         self.tensors["output.weight"] = Tensor("output.weight", "F8_E4M3", P + "embed_tokens.weight", "rows",
@@ -117,6 +142,11 @@ class Plan:
         self.tensors["output.scale"] = Tensor("output.scale", "F32", P + "embed_tokens.weight", "row_scales",
                                               [self.n_vocab])
         self._f32("output_norm.weight", P + "norm.weight", [self.h])
+        if self.n_ple:
+            w = self.n_layers * self.n_ple
+            self._f32("per_layer_token_embd.weight", P + "embed_tokens_per_layer.weight", [w, self.n_vocab], form="BF16")
+            self._f8("per_layer_model_proj.weight", P + "per_layer_model_projection.weight", [self.h, w])
+            self._f32("per_layer_proj_norm.weight", P + "per_layer_projection_norm.weight", [self.n_ple])
         for l in range(self.n_layers):
             full = self.kinds[l] == "full_attention"
             hd = int(tc["global_head_dim"] if full else tc["head_dim"])
@@ -126,14 +156,18 @@ class Plan:
             b = f"blk.{l}."
             self._f32(b + "attn_norm.weight", L + "input_layernorm.weight", [self.h])
             self._f8(b + "attn_q.weight", L + "self_attn.q_proj.weight", [self.h, nq * hd])
-            self._f8(b + "attn_k.weight", L + "self_attn.k_proj.weight", [self.h, nkv * hd])
-            if not (full and self.kev):
-                self._f8(b + "attn_v.weight", L + "self_attn.v_proj.weight", [self.h, nkv * hd])
-            elif L + "self_attn.v_proj.weight" in ck.t:
-                raise S.ConvertError(f"layer {l}: attention_k_eq_v with a v_proj")
+            if self.kv_src[l] != l:   # its keys and values are layer kv_src[l]'s
+                self.unread |= {L + "self_attn." + n for n in ("k_proj.weight", "v_proj.weight", "k_norm.weight")}
+            else:
+                self._f8(b + "attn_k.weight", L + "self_attn.k_proj.weight", [self.h, nkv * hd])
+                if not (full and self.kev):
+                    self._f8(b + "attn_v.weight", L + "self_attn.v_proj.weight", [self.h, nkv * hd])
+                elif L + "self_attn.v_proj.weight" in ck.t:
+                    raise S.ConvertError(f"layer {l}: attention_k_eq_v with a v_proj")
             self._f8(b + "attn_output.weight", L + "self_attn.o_proj.weight", [nq * hd, self.h])
             self._f32(b + "attn_q_norm.weight", L + "self_attn.q_norm.weight", [hd])
-            self._f32(b + "attn_k_norm.weight", L + "self_attn.k_norm.weight", [hd])
+            if self.kv_src[l] == l:
+                self._f32(b + "attn_k_norm.weight", L + "self_attn.k_norm.weight", [hd])
             self._f32(b + "post_attention_norm.weight", L + "post_attention_layernorm.weight", [self.h])
             self._f32(b + "ffn_norm.weight", L + "pre_feedforward_layernorm.weight", [self.h])
             if mlp_nvfp4:
@@ -146,6 +180,10 @@ class Plan:
                 self._f8(b + "ffn_down.weight", L + "mlp.down_proj.weight", [self.ff_pad, self.h], pad_cols=self.ff)
             self._f32(b + "post_ffw_norm.weight", L + "post_feedforward_layernorm.weight", [self.h])
             self._f32(b + "layer_scalar", L + "layer_scalar", [1])
+            if self.n_ple:
+                self._f8(b + "inp_gate.weight", L + "per_layer_input_gate.weight", [self.h, self.n_ple])
+                self._f8(b + "proj.weight", L + "per_layer_projection.weight", [self.n_ple, self.h])
+                self._f32(b + "post_norm.weight", L + "post_per_layer_input_norm.weight", [self.h])
             if self.moe:
                 self._f32(b + "post_ffw_norm_1.weight", L + "post_feedforward_layernorm_1.weight", [self.h])
                 self._f32(b + "post_ffw_norm_2.weight", L + "post_feedforward_layernorm_2.weight", [self.h])
@@ -156,7 +194,8 @@ class Plan:
         if drafter is not None:
             self._drafter(drafter)
         missing = [k for k in ck.t if k.startswith(P) and ".experts." not in k and ".router.per_expert_scale" not in k
-                   and ".router.scale" not in k and not any(t.src == k for t in self.tensors.values())]
+                   and ".router.scale" not in k and k not in self.unread
+                   and not any(t.src == k for t in self.tensors.values())]
         if missing:
             raise S.ConvertError("checkpoint tensors with no pack counterpart: " + ", ".join(missing[:8]))
 
@@ -172,6 +211,8 @@ class Plan:
             raise S.ConvertError("the drafter's ordered (centroid) head: not converted")
         if int(tc["num_kv_shared_layers"]) != int(tc["num_hidden_layers"]) or tc.get("enable_moe_block"):
             raise S.ConvertError("the drafter does not read every layer's keys from the model, or has experts")
+        if int(tc.get("hidden_size_per_layer_input") or 0):
+            raise S.ConvertError("the drafter has per-layer inputs; the engine runs a drafter without them")
         h = int(tc["hidden_size"])
         ff = pad_to(int(tc["intermediate_size"]))
         nq = int(tc["num_attention_heads"])
@@ -576,6 +617,12 @@ def model_kv(ck: C.Checkpoint, drafter: C.Checkpoint | None, name: str | None) -
     if tc.get("enable_moe_block"):
         kv.update({A + "expert_count": int(tc["num_experts"]), A + "expert_used_count": int(tc["top_k_experts"]),
                    A + "expert_feed_forward_length": int(tc["moe_intermediate_size"])})
+    src = kv_sources(tc)
+    if src != list(range(len(src))):   # layers that read an earlier layer's keys and values (E4B): the owner of each layer
+        kv[A + "attention.kv_source"] = src
+    if tc.get("hidden_size_per_layer_input"):   # per-layer embeddings (E4B): their width, and the token table's scale
+        n_ple = int(tc["hidden_size_per_layer_input"])
+        kv.update({A + "per_layer_input_length": n_ple, A + "per_layer_embedding_scale": _bf16_value(math.sqrt(n_ple))})
     if drafter is not None:
         dc, dt = drafter.config, drafter.text
         D = A + "assistant."
@@ -724,7 +771,7 @@ def build(a, Job, fingerprint, die) -> None:
         experts = Experts(ck, frozenset(parse_layers(a.experts_mxfp8))) if plan.moe else None
         name = a.name or "Gemma 4"
         kv = model_kv(ck, dr, name)
-        vision = has_vision(ck)
+        vision = has_vision(ck) and not a.no_vision
         for k in ("vision_config", "audio_config"):   # the towers the pack does not carry
             if ck.config.get(k) and not (k == "vision_config" and vision):
                 print(f"not converted: the checkpoint's {ck.config[k].get('model_type')} (the pack reads text only)",
@@ -804,3 +851,4 @@ def build(a, Job, fingerprint, die) -> None:
             partial.unlink(missing_ok=True)
     S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
+

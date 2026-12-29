@@ -40,10 +40,10 @@ public:
     /// The device bytes init takes for a model of geometry `g`, MLP width `n_ff_pad` (NVFP4 or FP8), `context` positions and
     /// caches of `kv`; `mxfp8`: some layer's experts are MXFP8 (their buffers are carved too).
     static uint64_t bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
-    /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
-    /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
-    /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
-    /// (model/beside.hpp), at most two slices in flight.
+    /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through the layers up to the last that keeps its own
+    /// caches (Geometry::kv_layers), their keys and values written to `caches` ([layer]); no head. Queued on `st`; `tokens`
+    /// are host memory, staged before the call returns. `paced`: decode windows run beside it (PrefillRequest::beside): its
+    /// layers go out a slice at a time against the step budget (model/beside.hpp), at most two slices in flight.
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
     /// The stream a chunk read beside decode windows runs on (the greatest priority: the windows take what it leaves).
     cudaStream_t beside_stream() const { return beside_; }
@@ -52,10 +52,13 @@ public:
     void picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st);
 
 private:
-    // positions pos0.. (and the tokens, when given) to the card
-    void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
-    // the layers over the chunk's rows in x_, the positions staged
+    // positions pos0.. (and the tokens, when given; or `pad` alone) to the card
+    void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st, int32_t pad = -1);
+    // the layers that fill the caches over the chunk's rows in x_, the positions staged
     void layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
+    // the per-layer embeddings: every layer's input for the chunk's rows, and layer l's gate and projection into mlp_
+    void ple_inputs(int rows, cudaStream_t st);
+    void ple_layer(int l, int rows, cudaStream_t st);
     struct Carve;
     void layout(Carve& c, const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
     // layer l's RAM experts into staging buffer l % 2, once the layer that read it last is done
@@ -69,6 +72,7 @@ private:
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr, *xn_ = nullptr;   // [C][E]
     float *q_ = nullptr, *k_ = nullptr, *v_ = nullptr, *qp_ = nullptr, *att_ = nullptr;
     float *g_ = nullptr, *u_ = nullptr;                                       // [C][n_ff_pad]
+    float* ple_ = nullptr;                                                    // [C][n_layers * n_ple]: each layer's per-layer input
     void* act_ = nullptr;                                                     // FP8 activations
     void* a4m_ = nullptr;                                                     // an NVFP4 MLP's FP4 activations
     float* gsm_ = nullptr;                                                    // and their token scales [C]
