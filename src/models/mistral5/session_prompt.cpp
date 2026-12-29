@@ -115,9 +115,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
 
-// The rows from which a read runs as a chunk rather than windows (chunk_from_rows, with experts off the card).
+// The rows from which a read runs as a chunk rather than windows (chunk_from_rows, with experts off the card). While the
+// prompt path holds its buffers the card has lent most copies, which slows windows several times: the fixed kChunkFrom then.
 int Session::chunk_from() const {
-    return m_.experts()->off_card() ? m_.prompt_chunk_from() : 2 * kDecodeRows;
+    if (!m_.experts()->off_card()) return 2 * kDecodeRows;
+    return prompt_->began() ? kChunkFrom : m_.prompt_chunk_from();
 }
 
 bool Session::file_prefill_windows() const {
