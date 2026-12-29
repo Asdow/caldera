@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -322,6 +323,45 @@ class Responses(Base):
         code, b = self.resp(tool_choice="required", tools=[])
         self.assertEqual((code, b["error"]["param"]), (400, "tool_choice"))
         self.assertEqual(self.engine.prompts, [])
+
+
+class Mistral5Forcing(unittest.TestCase):
+    """A named choice on Mistral 5 is one call: the model can go on to write the same call again and again."""
+
+    def test_a_named_choice_is_one_call(self):
+        from serve.models.mistral5 import ARGS as SEP, BOS, CALL, EOS, INST, INST_END, THINK, THINK_END, Mistral5
+
+        class MistralTok(ByteTokenizer):
+            SPECIALS = [BOS, EOS, INST, INST_END, THINK, THINK_END, CALL, SEP]
+
+        tok, dialect = MistralTok(), Mistral5()
+        again = CALL + "search" + SEP + '{"q": "2+2"}'
+
+        class Repeats(MockEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
+                opened = tok.decode(ids)
+                out = THINK + "Look it up." + THINK_END
+                if opened.endswith(CALL + "search" + SEP):
+                    out = '{"q": "2+2"}' + again * 3 + EOS
+                elif opened.endswith(CALL):
+                    out = again[len(CALL):] + again + EOS
+                for t in tok.encode(out, parse_special=True)[:max_new]:
+                    if cancel.is_set():
+                        return
+                    yield t
+
+        svc = Service(Repeats(tok, "x", max_context=32768), tok, dialect.template(""), dialect=dialect)
+        tools = [t["function"] for t in FN]
+        for choice, count in (({"type": "function", "function": {"name": "search"}}, 1), ("required", 2)):
+            for stream in (True, False):
+                with self.subTest(choice=choice, stream=stream):
+                    offered, force = forced_call(choice, tools, dialect.forced_opening)
+                    out = list(svc.run(tok.encode(INST + "2+2?" + INST_END, parse_special=True), True, offered, 600, {},
+                                       threading.Event(), force=force, stream_tools=stream))
+                    evs = [e for kind, e in out if kind == "event"]
+                    self.assertEqual([e.call.arguments for e in evs if e.kind == "tool_call"], [{"q": "2+2"}] * count)
+                    self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "")
+                    self.assertEqual(out[-1][1]["finish"], "stop")
 
 
 class Inkling2Forcing(unittest.TestCase):

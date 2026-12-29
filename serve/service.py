@@ -1729,7 +1729,9 @@ class Service:
                 out.append(ev)
             return out
         has_grammar = isinstance((sampling or {}).get(GRAMMAR_KEY), dict)
-        one_call = self.dialect.forced_call_ends_reply and bool(force) and force.rstrip().endswith(">")     # a named choice: the reply is that one call
+        # a named choice (its opening goes past the one any tool shares): the reply is that one call
+        one_call = self.dialect.forced_call_ends_reply and bool(force) and force != self.dialect.forced_opening(None)
+        called = False                                  # that call is written
         opening = []                                    # without thinking the prompt ends with the forced opening:
         forced_now = bool(force and not thinking)
         opening_text = (self.dialect.nothink_lead + force) if forced_now else ""
@@ -2055,7 +2057,7 @@ class Service:
                                             break
                                         was_thinking = True
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
-                                    finish = "stop"         # no second call after a forced one
+                                    finish, called = "stop", True   # no second call after a forced one
                                     break
                                 if phase_thinking and not phase_stopped and soft is not None \
                                         and parser.state != "reasoning" and not parser.buf and not detok.pending():
@@ -2367,7 +2369,7 @@ class Service:
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
-        last_evs = cut(parser.finish())
+        last_evs = [] if called else cut(parser.finish())   # after a forced call the parser holds only the next one's start
         if stops is not None and stops.hit is not None and finish == "length":
             finish = "stop"
         if lp_channels is not None:

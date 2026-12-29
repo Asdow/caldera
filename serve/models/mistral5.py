@@ -417,6 +417,7 @@ class Mistral5(Dialect):
     vision_layers_key = "mistral5.vision.block_count"
     none_effort = True                # thinking off renders as the lowest level, and the model still opens its block
     capped_finish = True
+    forced_call_ends_reply = True     # forced to one tool, the model can write that call again and again
     late_system = True                # the instruct tokenizer writes a system prompt wherever the conversation holds one
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}
