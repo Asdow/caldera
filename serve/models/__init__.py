@@ -111,6 +111,9 @@ class Dialect:
         """The text that opens a call to tool `name` (None: any tool), for a forced tool choice."""
         raise NotImplementedError
 
+    def format_kwargs(self, response_format) -> dict:
+        return {}
+
 
 def dialect_for(arch: str | None, template: str | None = None, protocol: str | None = None) -> Dialect:
     """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one. Qwen4's

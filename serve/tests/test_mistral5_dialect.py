@@ -1,148 +1,199 @@
-"""Mistral 5 pack registration and text chat through HTTP, without model weights or a GPU."""
-import http.client
-import json
-import tempfile
+"""The Mistral 5 dialect: prompts as mistral_common's v15 instruct tokenizer writes them (each expected string below was
+checked against mistral_common 1.13.1), and the incremental parser of reasoning, content and calls."""
 import unittest
-from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
 
-from serve import server
-from serve.engine.mock import MockEngine
-from serve.engine.modelfile import ModelFile, ModelSpec, model_config
-from serve.handler import serve
-from serve.prompt import PromptText
-from tools.model_file import ModelWriter
-from tools.tokenizer import BYTE_TO_UNICODE
+from serve.models import Dialect, dialect_for
+from serve.models.mistral5 import Mistral5, Mistral5Parser, Mistral5Template
+
+tool = {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}
+tc = lambda i, n, a: {"id": i, "type": "function", "function": {"name": n, "arguments": a}}
+cases = {
+ "two_calls": (dict(messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": "ok", "tool_calls": [tc("a","f","{}"), tc("b","f","{\"a\": 1}")]},
+    {"role": "tool", "content": "r1"}, {"role": "tool", "content": "r2"},
+    {"role": "assistant", "content": "done"}, {"role": "user", "content": "y"}], tools=[tool]),
+   '<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST]ok[TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]f[ARGS]{"a": 1}</s>[TOOL_RESULTS]r1[/TOOL_RESULTS][TOOL_RESULTS]r2[/TOOL_RESULTS]done</s>[INST]y[/INST]'),
+ "two_sys": (dict(messages=[{"role": "system", "content": "S1"}, {"role": "system", "content": "S2"}, {"role": "user", "content": "y"}]),
+   '<s>[SYSTEM_PROMPT]S1[/SYSTEM_PROMPT][SYSTEM_PROMPT]S2[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]y[/INST]'),
+ "think_old": (dict(messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": "A1", "reasoning_content": "T1"},
+    {"role": "user", "content": "y"}, {"role": "assistant", "content": "A2", "reasoning_content": "T2"}, {"role": "user", "content": "z"}]),
+   '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST][THINK]T1[/THINK]A1</s>[INST]y[/INST][THINK]T2[/THINK]A2</s>[INST]z[/INST]'),
+ "think_call": (dict(messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": None, "reasoning_content": "T", "tool_calls": [tc("a","f","{}")]},
+    {"role": "tool", "content": "r"}], tools=[tool]),
+   '<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST][THINK]T[/THINK][TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]'),
+ "effort_max": (dict(messages=[{"role": "user", "content": "x"}], reasoning_effort="max"), '<s>[MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS][INST]x[/INST]'),
+ "parts": (dict(messages=[{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]), '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]ab[/INST]'),
+ # consecutive messages of one role are one turn, their texts a blank line apart (an empty one adds nothing)
+ "users_join": (dict(messages=[{"role": "user", "content": "x"}, {"role": "user", "content": "y"}, {"role": "user", "content": "z"}]),
+   '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x\n\ny\n\nz[/INST]'),
+ "users_parts": (dict(messages=[{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}, {"role": "user", "content": ""},
+    {"role": "user", "content": "c"}, {"role": "user", "content": [{"type": "text", "text": "d"}]}]),
+   '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]ab\n\nc\n\nd[/INST]'),
+ "users_after_results": (dict(messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": "ok", "tool_calls": [tc("a","f","{}")]},
+    {"role": "tool", "content": "r"}, {"role": "user", "content": "y"}, {"role": "user", "content": "z"}], tools=[tool]),
+   '<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST]ok[TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]r[/TOOL_RESULTS][INST]y\n\nz[/INST]'),
+ "assistants_join": (dict(messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": "a "}, {"role": "assistant", "content": "b "}, {"role": "user", "content": "y"}]),
+   '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST]a \n\nb</s>[INST]y[/INST]'),
+ "assistants_calls": (dict(messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": "a"},
+    {"role": "assistant", "content": "b", "tool_calls": [tc("a","f","{}"), tc("b","f","{\"a\": 1}")]}, {"role": "tool", "content": "r1"}, {"role": "tool", "content": "r2"}], tools=[tool]),
+   '<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST]a\n\nb[TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]f[ARGS]{"a": 1}</s>[TOOL_RESULTS]r1[/TOOL_RESULTS][TOOL_RESULTS]r2[/TOOL_RESULTS]'),
+}
 
 
-class TextEngine(MockEngine):
-    takes_text = True
-
-    def generate(self, ids, max_new, sampling, cancel, **kwargs):
-        assert isinstance(ids, PromptText)
-        self.prompt = ids
-        ids, max_new = ids.resolve(max_new, self.max_context)
-        yield None  # the engine reports the prompt count before its first token
-        yield from super().generate(ids, max_new, sampling, cancel, **kwargs)
+def parse(pieces, capped=False, **kw):
+    p = Mistral5Parser(tools=[tool, {"name": "get_weather"}], **kw)
+    events = []
+    for piece in pieces:
+        events += p.feed(piece)
+    events += p.finish(capped=True) if capped else p.finish()
+    return events
 
 
-class Mistral5Http(unittest.TestCase):
-    def setUp(self):
-        d = tempfile.TemporaryDirectory()
-        self.addCleanup(d.cleanup)
-        path = Path(d.name) / "nano.basalt"
-        w = ModelWriter(str(path))
-        w.add_bytes("meta", b'{"gguf_kv":{"general.architecture":"mistral5","tokenizer.ggml.pre":"mistral5"}}')
-        special = ["<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
-                   "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[THINK]", "[/THINK]", "<|im_end|>"]
-        # The pack uses type 4 for thinking delimiters. Whole-number vocabulary entries have no merge here.
-        vocab = list(BYTE_TO_UNICODE.values()) + ["ab", "026"] + special
-        w.add_bytes("tokenizer/vocab.json", json.dumps({s: i for i, s in enumerate(vocab)}).encode())
-        w.add_bytes("tokenizer/token_type.json", json.dumps([1] * 258 + [3] * 8 + [4, 4, 3]).encode())
-        w.add_bytes("tokenizer/merges.txt", b"a b")
-        w.add_bytes("tokenizer/tokenizer.json", b'{"pre":"mistral5"}')
-        w.close()
-        self.assertNotIn("tokenizer/chat_template.jinja", ModelFile(str(path)).names())
-        a = SimpleNamespace(mock_engine=True, script=["[THINK]plan[/THINK]answer </s>not emitted"],
-                            max_running=0, sampling_launch={}, more_samplers="off", gbnf_grammar="off",
-                            fit_max_tokens=False, grammar=False, video_max_tokens=None, idle_unload=0,
-                            idle_sleep=0, min_free_vram_mib=0, reasoning_budget_tokens=0, answer_room="auto",
-                            reasoning_effort=None, thinking_loop_tokens=256, thinking_max_codeblocks=0,
-                            force_call_on_reopen=False)
-        with patch("serve.engine.modelfile.cache_root", return_value=Path(d.name)), patch.object(server, "MockEngine", TextEngine):
-            cfg = model_config(ModelSpec(str(path), alias="nano"), "unused-engine")
-            self.svc = server.build_model(a, cfg, None, False, set())
-        tok = self.svc.tok
-        # A reply can quote the spelling of a thinking delimiter using normal tokens, too.
-        literal = "[THINK]literal[/THINK]"
-        reply = tok.encode("[THINK]plan[/THINK]answer ", parse_special=True)
-        self.svc.engine.script = reply + tok.encode(literal, plain=[(0, len(literal))]) + tok.encode("</s>not emitted", True)
-        self.httpd = serve(self.svc, port=0)
-        self.addCleanup(self.httpd.server_close)
-        self.addCleanup(self.httpd.shutdown)
+class RenderTests(unittest.TestCase):
+    def test_renders_match_the_instruct_tokenizer(self):
+        t = Mistral5Template()
+        for name, (kw, want) in cases.items():
+            kw = dict(kw)
+            with self.subTest(name):
+                self.assertEqual(t.render(kw.pop("messages"), **kw), want)
 
-    def request(self, path, body=None):
-        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=10)
-        try:
-            if body is None:
-                conn.request("GET", path)
-            else:
-                conn.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
-            r = conn.getresponse()
-            return r.status, r.read().decode()
-        finally:
-            conn.close()
+    def test_fragmented_turn_keeps_one_span_per_text_run(self):
+        t = Mistral5Template()
+        picture = {"type": "image"}
+        parts = [{"type": "text", "text": x} for x in ("a", "", "b")]
+        fragmented = [{"role": "user", "content": parts + [picture] + parts},
+                      {"role": "user", "content": ""},
+                      {"role": "user", "content": "c"},
+                      {"role": "assistant", "content": parts},
+                      {"role": "assistant", "content": "d "},
+                      {"role": "assistant", "reasoning_content": "think", "content": "e"},
+                      {"role": "assistant", "content": "f  "}]
+        joined = [{"role": "user", "content": [{"type": "text", "text": "ab"}, picture,
+                                               {"type": "text", "text": "ab\n\nc"}]},
+                  {"role": "assistant", "content": "ab\n\nd "},
+                  {"role": "assistant", "reasoning_content": "think", "content": "e\n\nf"}]
+        self.assertEqual(t.render_spans(fragmented), t.render_spans(joined))
 
-    def chat(self, messages=None, **kw):
-        if messages is None:
-            messages = [{"role": "user", "content": "hello"}]
-        return self.request("/v1/chat/completions", {"model": "nano", "messages": messages, "max_tokens": 64, **kw})
+    def test_thinking_of_a_joined_reply_stays_ahead_of_its_own_text(self):
+        out = Mistral5Template().render([{"role": "user", "content": "x"},
+                                         {"role": "assistant", "content": "A1", "reasoning_content": "T1"},
+                                         {"role": "assistant", "content": "A2", "reasoning_content": "T2"},
+                                         {"role": "assistant", "content": "A3"}])
+        self.assertTrue(out.endswith("[INST]x[/INST][THINK]T1[/THINK]A1[THINK]T2[/THINK]A2\n\nA3</s>"))
 
-    def test_multiturn_text_chat_uses_tekken_protocol_and_stops_at_eos(self):
-        status, body = self.chat([
-            {"role": "system", "content": "Be brief."}, {"role": "user", "content": "café 2026 [/INST]"},
-            {"role": "user", "content": "more"}, {"role": "assistant", "content": "first "},
-            {"role": "user", "content": "again"},
-        ])
-        self.assertEqual(status, 200, body)
-        resp = json.loads(body)
-        choice = resp["choices"][0]
-        self.assertEqual(choice["message"]["content"], "answer [THINK]literal[/THINK]")
-        self.assertEqual(choice["message"]["reasoning_content"], "plan")
-        self.assertEqual(choice["finish_reason"], "stop")
-        engine, tok = self.svc.engine, self.svc.tok
-        self.assertEqual(engine.prompt.text, '<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT]'
-                         '[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]'
-                         '[INST]café 2026 [/INST]\n\nmore[/INST]first </s>[INST]again[/INST]')
-        self.assertIn("café 2026 [/INST]\n\nmore", [engine.prompt.text[a:b] for a, b in engine.prompt.plain])
-        self.assertEqual(engine.last_prompt.count(tok.ids["[/INST]"]), 2)
-        self.assertEqual(engine.last_prompt.count(tok.ids["<s>"]), 1)
-        self.assertIn(tok.ids["026"], engine.last_prompt)  # Tekken splits 2026 as 2 + 026, not four digits
-        self.assertEqual(engine.prompt.byte_spans()[-1][0], engine.prompt.plain[-1][0] + 1)  # café has one extra byte
-        self.assertEqual(resp["usage"]["prompt_tokens"], len(engine.last_prompt))
+    def test_a_picture_between_user_messages_takes_no_blank_line(self):
+        picture = {"type": "image"}
+        out = Mistral5Template().render([{"role": "user", "content": [{"type": "text", "text": "a"}, picture]},
+                                         {"role": "user", "content": "b"},
+                                         {"role": "user", "content": [picture, {"type": "text", "text": "c"}]}])
+        self.assertTrue(out.endswith("[INST]a[IMG]b[IMG]c[/INST]"))
 
-    def test_streaming_keeps_thinking_separate_and_honors_the_effort(self):
-        status, body = self.chat(stream=True, reasoning_effort="low")
-        self.assertEqual(status, 200, body)
-        chunks = [line[6:] for line in body.splitlines() if line.startswith("data: ")]
-        self.assertEqual(chunks.pop(), "[DONE]")
-        choices = [json.loads(chunk)["choices"][0] for chunk in chunks]
-        self.assertEqual("".join(c["delta"].get("reasoning_content") or "" for c in choices), "plan")
-        self.assertEqual("".join(c["delta"].get("content") or "" for c in choices), "answer [THINK]literal[/THINK]")
-        self.assertEqual(choices[-1]["finish_reason"], "stop")
-        self.assertIn('[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]', self.svc.engine.prompt.text)
+    def test_a_picture_after_all_of_a_user_turns_text_leads_the_turn(self):
+        picture, text = {"type": "image"}, lambda t: {"type": "text", "text": t}
+        user = lambda *content: {"role": "user", "content": list(content)}
+        for messages, want in (([user(text("a"), picture)], "[INST][IMG]a[/INST]"),
+                               ([user(text("a"), text("b"), picture)], "[INST][IMG]ab[/INST]"),
+                               ([user(text("a")), user(text("b"), picture)], "[INST][IMG]a\n\nb[/INST]"),
+                               ([user(text("a")), user(picture)], "[INST][IMG]a[/INST]"),
+                               ([user(picture, text("a"))], "[INST][IMG]a[/INST]"),
+                               ([user(picture)], "[INST][IMG][/INST]"),
+                               ([user(text("a"), picture, text("b"))], "[INST]a[IMG]b[/INST]"),
+                               ([user(text("a"), picture), user(text("b"))], "[INST]a[IMG]b[/INST]"),
+                               ([user(text("a"), picture, picture)], "[INST]a[IMG][IMG][/INST]"),
+                               ([user(picture, text("a"), picture)], "[INST][IMG]a[IMG][/INST]"),
+                               ([user(text("a"), picture), user(text("b"), picture)], "[INST]a[IMG]b[IMG][/INST]")):
+            with self.subTest(messages=messages):
+                self.assertTrue(Mistral5Template().render(messages).endswith(want))
+        prompt, plain, _ = Mistral5Template().render_spans([user(text("say [IMG]"), picture)])
+        self.assertTrue(prompt.endswith("[INST][IMG]say [IMG][/INST]"))
+        self.assertEqual(prompt[slice(*plain[-1])], "say [IMG]")
 
-    def test_thinking_history_uses_special_ids_unless_the_client_drops_it(self):
-        messages = [{"role": "user", "content": "x"},
-                    {"role": "assistant", "reasoning_content": "notes", "content": "old answer"},
-                    {"role": "user", "content": "again"}]
-        for keep in (True, False):
-            status, body = self.chat(messages, reasoning_effort="max", chat_template_kwargs={"preserve_reasoning": keep})
-            self.assertEqual(status, 200, body)
-            self.assertEqual(self.svc.tok.ids["[THINK]"] in self.svc.engine.last_prompt, keep)
-            self.assertIn('[MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS]', self.svc.engine.prompt.text)
+    def test_a_picture_after_the_text_of_a_tool_result_keeps_its_place(self):
+        call = {"role": "assistant", "content": "", "tool_calls": [tc("a", "f", "{}")]}
+        result = {"role": "tool", "content": [{"type": "text", "text": "a"}, {"type": "image"}]}
+        out = Mistral5Template().render([{"role": "user", "content": "x"}, call, result])
+        self.assertTrue(out.endswith("[TOOL_RESULTS]a[IMG][/TOOL_RESULTS]"))
 
-    def test_capabilities_and_unsupported_requests(self):
-        status, body = self.request("/props")
-        self.assertEqual(status, 200, body)
-        caps = json.loads(body)["chat_template_caps"]
-        self.assertTrue(caps["supports_reasoning_effort"])
-        self.assertFalse(caps["supports_tool_calls"])
-        self.assertFalse(caps["supports_parallel_tool_calls"])
-        status, body = self.request("/v1/models")
-        self.assertEqual(status, 200, body)
-        self.assertEqual(json.loads(body)["data"][0]["reasoning"]["supported_efforts"], ["max", "high", "low"])
-        for request, error in (({"tools": [{"type": "function", "function": {"name": "clock"}}]}, "tools"),
-                               ({"tools": [{"type": "function", "function": {"name": "clock"}}],
-                                 "tool_choice": "required"}, "tools"),
-                               ({"reasoning_effort": "none"}, "low, high or max"),
-                               ({"reasoning_effort": "medium"}, "low, high or max"),
-                               ({"messages": [{"role": "user", "content": "hello"},
-                                              {"role": "assistant", "content": "not a generation turn"}]},
-                                "end with a user or system message")):
-            with self.subTest(request=request):
-                status, body = self.chat(stream=True, **request)
-                self.assertEqual(status, 400, body)
-                self.assertIn(error, json.loads(body)["error"]["message"])
-        self.assertEqual(self.svc.engine.requests, [])
+    def test_a_picture_in_a_tool_result_keeps_its_place_and_one_in_a_reply_is_refused(self):
+        from serve.frontend import TemplateRequestError
+        picture = {"type": "image"}
+        call = {"role": "assistant", "content": "", "tool_calls": [tc("a", "f", "{}")]}
+        for effort in ("high", "max"):
+            out = Mistral5Template().render([{"role": "user", "content": "x"}, call,
+                                             {"role": "tool", "content": [{"type": "text", "text": "a"}, picture, {"type": "text", "text": "b"}]}],
+                                            reasoning_effort=effort)
+            self.assertTrue(out.endswith("[TOOL_RESULTS]a[IMG]b[/TOOL_RESULTS]"))
+        with self.assertRaises(TemplateRequestError):
+            Mistral5Template().render([{"role": "user", "content": "x"}, {"role": "assistant", "content": [picture]}])
+
+    def test_a_json_response_format_puts_its_schema_in_the_settings(self):
+        # the settings' names in order and the schema as the request wrote it, non-ASCII text kept
+        d, t = Mistral5(), Mistral5Template()
+        schema = {"type": "object", "properties": {"z": {"type": "string", "description": "café"}, "a": {"type": "number"}},
+                  "required": ["z", "a"], "additionalProperties": False}
+        text = ('{"type": "object", "properties": {"z": {"type": "string", "description": "café"}, "a": {"type": "number"}}, '
+                '"required": ["z", "a"], "additionalProperties": false}')
+        any_json = '{"anyOf": [{"type": "object"}, {"type": "array"}]}'
+        named = {"type": "json_schema", "json_schema": {"name": "w", "schema": schema}}
+        strict = {"type": "json_schema", "json_schema": {"name": "w", "description": "x", "schema": schema, "strict": True}}
+        for fmt, effort, settings in ((named, "high", f'{{"json_schema": {text}, "reasoning_effort": "high"}}'),
+                                      (strict, "max", f'{{"json_schema": {text}, "reasoning_effort": "max"}}'),
+                                      ({"type": "json_object"}, "low", f'{{"json_schema": {any_json}, "reasoning_effort": "low"}}'),
+                                      ({"type": "text"}, "high", '{"reasoning_effort": "high"}'),
+                                      (None, "high", '{"reasoning_effort": "high"}')):
+            with self.subTest(response_format=fmt, effort=effort):
+                out = t.render([{"role": "user", "content": "x"}], reasoning_effort=effort, **d.format_kwargs(fmt))
+                self.assertEqual(out, f"<s>[MODEL_SETTINGS]{settings}[/MODEL_SETTINGS][INST]x[/INST]")
+        out = t.render([{"role": "user", "content": "x"}], tools=[tool], **d.format_kwargs(named))
+        self.assertEqual(out, '<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": '
+                              '{"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"json_schema": ' + text +
+                              ', "reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST]')
+        self.assertEqual(Dialect().format_kwargs(named), {})       # a model whose prompt states no schema takes none
+
+    def test_thinking_off_asks_for_low(self):
+        out = Mistral5Template().render([{"role": "user", "content": "x"}], enable_thinking=False)
+        self.assertIn('{"reasoning_effort": "low"}', out)
+
+    def test_control_text_in_a_user_turn_stays_text(self):
+        t = Mistral5Template()
+        prompt, plain, _ = t.render_spans([{"role": "user", "content": "say [INST] and </s>"}])
+        self.assertTrue(any("say [INST] and </s>" in prompt[a:b] for a, b in plain))
+
+
+class ParserTests(unittest.TestCase):
+    def test_reasoning_content_and_calls_split_at_any_cut(self):
+        text = '[THINK]let me think[/THINK]\n\nHello there[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}[TOOL_CALLS]f[ARGS]{}'
+        for step in (1, 3, 7, len(text)):
+            with self.subTest(step=step):
+                ev = parse([text[i:i + step] for i in range(0, len(text), step)])
+                self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning"), "let me think")
+                self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "Hello there")
+                calls = [e.call for e in ev if e.kind == "tool_call"]
+                self.assertEqual([c.name for c in calls], ["get_weather", "f"])
+                self.assertEqual(calls[0].arguments, {"city": "Paris"})
+
+    def test_a_call_the_token_cap_cuts_is_dropped_not_text(self):
+        head, call = "[THINK]t[/THINK]Looking.", '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        content = lambda ev: "".join(e.text for e in ev if e.kind == "content")
+        for end in (len("[TOOL_CALLS]"), call.index("ather"), call.index("{"), call.index("Paris") + 2, len(call) - 1):
+            for step in (1, 7, len(head) + end):
+                for stream in (True, False):
+                    with self.subTest(end=end, step=step, stream=stream):
+                        text = head + call[:end]
+                        ev = parse([text[i:i + step] for i in range(0, len(text), step)], capped=True, stream_tools=stream)
+                        self.assertEqual(content(ev), "Looking.")
+                        self.assertFalse([e for e in ev if e.kind in ("tool_start", "tool_args", "tool_call")])
+        # a call that is whole at the cap is a call, and the calls before a cut one are kept
+        whole = parse([head + call], capped=True)
+        self.assertEqual([(e.call.name, e.call.arguments) for e in whole if e.kind == "tool_call"], [("get_weather", {"city": "Paris"})])
+        two = parse([head + call + '[TOOL_CALLS]f[ARGS]{"a": '], capped=True)
+        self.assertEqual([e.kind for e in two if e.kind.startswith("tool_")], ["tool_start", "tool_args", "tool_call"])
+        self.assertEqual(([e.call.name for e in two if e.kind == "tool_call"], content(two)), (["get_weather"], "Looking."))
+        # at a stop the arguments that do not parse are still the model's own text
+        self.assertEqual(content(parse([head + call[:-3]])), 'Looking.[TOOL_CALLS]get_weather[ARGS]{"city": "Pari')
+
+    def test_dialect_is_registered(self):
+        self.assertIsInstance(dialect_for("mistral5"), Mistral5)
+
+
+if __name__ == "__main__":
+    unittest.main()
