@@ -115,11 +115,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
 
-// The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
-// a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
+// The rows from which a read runs as a chunk rather than windows (chunk_from_rows, with experts off the card). While the
+// prompt path holds its buffers the card has lent most copies, which slows windows several times: the fixed kChunkFrom then.
 int Session::chunk_from() const {
-    constexpr int kCopiedFrom = 320;
-    return m_.experts()->off_card() ? kCopiedFrom : 2 * kDecodeRows;
+    if (!m_.experts()->off_card()) return 2 * kDecodeRows;
+    return prompt_->began() ? kChunkFrom : m_.prompt_chunk_from();
 }
 
 bool Session::file_prefill_windows() const {
@@ -164,9 +164,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         // the chunks left, spread evenly over the passes they need (7 chunks, 3 a pass: 3, 2, 2), so the last pass is not a lone
         // short tail that waits for a whole sweep of the staging
         const int left = r.n_tokens - t0;
-        // Keep a short final read on the same window kernels as a single-chunk pass.
+        // Keep a short final read on the same window kernels as a single-chunk pass. A longer one joins the last pass, whose
+        // copies it shares, so the measured chunk_from() is no bound for it.
         const int tail = left % PromptPath::kMaxChunk;
-        const int bulk = left > tail && tail <= chunk_from() ? left - tail : left;
+        const int bulk = left > tail && tail <= std::min(chunk_from(), kChunkFrom) ? left - tail : left;
         const int chunks = (bulk + PromptPath::kMaxChunk - 1) / PromptPath::kMaxChunk;
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk);
