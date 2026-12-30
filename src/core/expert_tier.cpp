@@ -8,6 +8,7 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/exact_slots.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 
 #include "basalt/core/load_progress.hpp"
@@ -24,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -32,6 +34,8 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -40,6 +44,100 @@ namespace {
 
 constexpr size_t kMaxPending = 128;              // copies claimed a window
 constexpr size_t kEvents = 2 * kMaxPending;      // a window's and the last one's copies
+
+// Poll a landing event/stream with a deadline instead of an unbounded sync, on gfx103x only (the arch whose
+// SDMA copy ring wedges): a wedged copy never signals, and waiting forever turns it into a stall-watchdog
+// kill minutes later. On expiry, end through the watchdog path (kStallExit) so the server restarts the
+// engine and re-reads the prompt promptly. Other targets keep the plain synchronize. The poll spins for
+// the first 2 ms (normal landings complete there) and then backs off to 200 us sleeps, so the hot path
+// adds no wakeup latency. BASALT_LAND_TIMEOUT_S overrides the deadline in seconds (0 = unbounded).
+inline long land_timeout_s() {
+    static const long v = []() {
+        const char* e = std::getenv("BASALT_LAND_TIMEOUT_S");
+        return e ? std::atol(e) : 120;
+    }();
+    return v;
+}
+inline bool land_is_gfx103x() {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    static std::atomic<int> known[64];
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (dev < 0 || dev >= 64) return false;
+    int v = known[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        hipDeviceProp_t prop{};
+        v = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+             std::string_view(prop.gcnArchName).rfind("gfx103", 0) == 0)
+                ? 1
+                : -1;
+        if (v < 0) (void) cudaGetLastError();
+        known[dev].store(v, std::memory_order_release);
+    }
+    return v > 0;
+#else
+    return false;
+#endif
+}
+inline bool land_wait_event(cudaEvent_t ev, const std::string& area, const std::string& what) {
+    const long limit = land_is_gfx103x() ? land_timeout_s() : 0;
+    if (limit <= 0) {
+        if (const cudaError_t ce = cudaEventSynchronize(ev); ce != cudaSuccess) {
+            basalt::log::error(area.c_str(), "%s: %s", what.c_str(), cudaGetErrorString(ce));
+            return false;
+        }
+        return true;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + std::chrono::seconds(limit);
+    for (;;) {
+        const cudaError_t ce = cudaEventQuery(ev);
+        if (ce == cudaSuccess) return true;
+        if (ce != cudaErrorNotReady) {
+            basalt::log::error(area.c_str(), "%s: %s", what.c_str(), cudaGetErrorString(ce));
+            return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            basalt::log::error(area.c_str(), "%s: no completion in %ld s (wedged copy queue) -- exiting so the server restarts the engine",
+                               what.c_str(), limit);
+            basalt::core::end_engine(basalt::core::kStallExit);
+        }
+        if (now - start > std::chrono::milliseconds(2))
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+}
+inline bool land_wait_stream(cudaStream_t st, const std::string& area, const std::string& what) {
+    const long limit = land_is_gfx103x() ? land_timeout_s() : 0;
+    if (limit <= 0) {
+        if (const cudaError_t ce = cudaStreamSynchronize(st); ce != cudaSuccess) {
+            basalt::log::error(area.c_str(), "%s: %s", what.c_str(), cudaGetErrorString(ce));
+            return false;
+        }
+        return true;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + std::chrono::seconds(limit);
+    for (;;) {
+        const cudaError_t ce = cudaStreamQuery(st);
+        if (ce == cudaSuccess) return true;
+        if (ce != cudaErrorNotReady) {
+            basalt::log::error(area.c_str(), "%s: %s", what.c_str(), cudaGetErrorString(ce));
+            return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            basalt::log::error(area.c_str(), "%s: no completion in %ld s (wedged copy queue) -- exiting so the server restarts the engine",
+                               what.c_str(), limit);
+            basalt::core::end_engine(basalt::core::kStallExit);
+        }
+        if (now - start > std::chrono::milliseconds(2))
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+}
 }  // namespace
 
 ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
@@ -1170,14 +1268,12 @@ void ExpertTier::land(int layer) {
 
 void ExpertTier::land_all() {
     if (peer_after_ != nullptr) {
-        if (const cudaError_t ce = cudaEventSynchronize(peer_after_); ce != cudaSuccess)
-            basalt::log::error(s_.area.c_str(), "tier land_all second card wait: %s", cudaGetErrorString(ce));
+        land_wait_event(peer_after_, s_.area, "tier land_all second card wait");
         peer_after_ = nullptr;
     }
     issue(-1, kAllPieces);
     for (const Pending& p : pending_) {
-        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
-            basalt::log::error(s_.area.c_str(), "tier land_all layer %d sync: %s", p.layer, cudaGetErrorString(ce));
+        land_wait_event(events_[(size_t) p.event], s_.area, "tier land_all layer " + std::to_string(p.layer) + " sync");
         apply(p);
     }
     pending_.clear();
@@ -1194,10 +1290,8 @@ void ExpertTier::settle() {
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
     land_all();
     for (const auto& [name, st] : std::array<std::pair<const char*, cudaStream_t>, 3>{
-             {{"copy", copy_stream_}, {"out", out_stream_}, {"fetch", fetch_stream_}}}) {
-        if (const cudaError_t ce = cudaStreamSynchronize(st); ce != cudaSuccess)
-            basalt::log::error(s_.area.c_str(), "tier settle %s sync: %s", name, cudaGetErrorString(ce));
-    }
+             {{"copy", copy_stream_}, {"out", out_stream_}, {"fetch", fetch_stream_}}})
+        land_wait_stream(st, s_.area, std::string("tier settle ") + name + " sync");
 }
 
 void ExpertTier::begin_token(int n_tokens) {
@@ -1967,7 +2061,7 @@ void ExpertTier::restore(bool ranked_too) {
                 if (!place(ranked(l, k))) break;
         } else {
             // With multi-class VRAM slots, a larger expert may find no empty fitting slot while smaller empty slots remain:
-            // never let restore() evict an already-resident expert — only place when an empty fitting slot exists.
+            // never let restore() evict an already-resident expert â€” only place when an empty fitting slot exists.
             const auto has_empty_for = [&](int e) {
                 const uint64_t need = blob_bytes_at(l, e);
                 for (int64_t s = lo; s < lo + live_n(l); ++s)

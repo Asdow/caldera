@@ -8,12 +8,15 @@
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+
+#include <string_view>
 #if defined(__HIPCC__)
 #include "basalt/gpu/hip_mma.cuh"
 #endif
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -172,6 +175,10 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
 // ---- indexer scores ---------------------------------------------------------------------------------------------------
 constexpr int kIdxHeads = 4;
 constexpr int kScoreKeys = 128, kScoreWarps = 8, kScoreRows = kScoreWarps * 16 / kIdxHeads;
+// The gfx1030 wide stage uses its own narrower constants (4 warps / 16 rows / 80 keys); the
+// upstream stage keeps 128-key tiles on 8 warps for CUDA and newer AMD targets.
+constexpr int kScoreWarpsGfx1030 = 4, kScoreRowsGfx1030 = kScoreWarpsGfx1030 * 16 / kIdxHeads;
+constexpr int kWideKeys = 80;   // gfx1030 wide stage's key tile
 constexpr int kScoreLd = kIdxDim + 16;
 
 // A tile's keys are read as 4-byte words (a key's codes, then its scale). Every word of a tile is loaded into registers
@@ -277,6 +284,122 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
     }
 }
 
+#if defined(__HIPCC__)
+__device__ void idx_scores_wide_stage_gfx1030(const float* __restrict__ qf, const float* __restrict__ qw,
+                                      const int32_t* __restrict__ pos, int rows, int top_k,
+                                      const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores,
+                                      int64_t ld) {
+    // RDNA2 form: the generic mma_e4m3 path emulates FP8 MMA in scalar code and reconverts the same
+    // activation bytes for every key tile. Here both tiles are dequantized to FP16 in LDS once (E4M3
+    // values are exact in FP16) and the inner loop is plain FMA; the head reduction moves to a second
+    // LDS pass. Same sums, different float accumulation order than the fragment path.
+    const int r0 = blockIdx.y * kScoreRowsGfx1030, tid = (int) threadIdx.x;
+    const int64_t key0 = (int64_t) blockIdx.x * kWideKeys;
+    __shared__ int64_t s_n;
+    if (tid == 0) {
+        int64_t n = 0;
+        for (int i = 0; i < kScoreRowsGfx1030 && r0 + i < rows; ++i) {
+            const int64_t ni = (int64_t) pos[r0 + i] + 1;
+            if (ni > top_k && ni > n) n = ni;
+        }
+        s_n = n;
+    }
+    __shared__ __align__(16) uint16_t sa[kScoreRowsGfx1030 * kIdxHeads][kIdxDim + 4];
+    __shared__ __align__(16) float sb[kWideKeys][kIdxDim + 4];   // FP32 staging (132-float stride: float4 chunks stay 16B aligned)
+    __shared__ float sks[kWideKeys];
+    __syncthreads();
+    if (key0 >= s_n) return;
+    for (int i = tid; i < kScoreRowsGfx1030 * kIdxHeads * (kIdxDim / 4); i += kScoreWarpsGfx1030 * 32) {
+        const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
+        if (r0 + ar / kIdxHeads < rows) {
+            const float4 v = *reinterpret_cast<const float4*>(qf + ((size_t) r0 * kIdxHeads + ar) * kIdxDim + 4 * c);
+            sa[ar][4 * c] = bk::f16_from_f32(v.x);
+            sa[ar][4 * c + 1] = bk::f16_from_f32(v.y);
+            sa[ar][4 * c + 2] = bk::f16_from_f32(v.z);
+            sa[ar][4 * c + 3] = bk::f16_from_f32(v.w);
+        } else {
+            sa[ar][4 * c] = sa[ar][4 * c + 1] = sa[ar][4 * c + 2] = sa[ar][4 * c + 3] = 0;
+        }
+    }
+    uint32_t kw[kKeyTileLoads<kWideKeys, kScoreWarpsGfx1030 * 32>];
+    key_tile_load<kWideKeys, kScoreWarpsGfx1030 * 32>(kw, idx, cs, key0, s_n);
+#pragma unroll
+    for (int it = 0; it < kKeyTileLoads<kWideKeys, kScoreWarpsGfx1030 * 32>; ++it) {
+        const int i = tid + it * kScoreWarpsGfx1030 * 32, kk = i / kKeyWords, c = i % kKeyWords;
+        if (i < kWideKeys * kKeyWords) {
+            if (c < kIdxDim / 4) {
+                const uint32_t w = kw[it];
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    sb[kk][4 * c + j] = from_e4m3((uint8_t) (w >> (8 * j)));
+            } else {
+                sks[kk] = __uint_as_float(kw[it]);
+            }
+        }
+    }
+    __syncthreads();
+    // Two A rows x 20 keys per thread: float4 key-tile loads over 4-wide d chunks (one vector load
+    // serves 8 FMAs) and packed uint32 A loads; per-output accumulation order (d ascending) is
+    // unchanged, so scores stay bit-identical to the scalar mapping.
+    const int ag2 = tid >> 2;                     // Arow pair (2*ag2, 2*ag2+1)
+    const int kbase = (tid & 3) * (kWideKeys / 4);   // this thread's quarter of the key tile
+    float acc0[kWideKeys / 4] = {}, acc1[kWideKeys / 4] = {};
+    for (int d = 0; d < kIdxDim; d += 4) {
+        float a0v[4], a1v[4];
+#pragma unroll
+        for (int j = 0; j < 4; j += 2) {
+            const uint32_t p0 = *reinterpret_cast<const uint32_t*>(&sa[2 * ag2][d + j]);
+            const uint32_t p1 = *reinterpret_cast<const uint32_t*>(&sa[2 * ag2 + 1][d + j]);
+            a0v[j] = bk::f32_from_f16((uint16_t) p0);
+            a0v[j + 1] = bk::f32_from_f16((uint16_t) (p0 >> 16));
+            a1v[j] = bk::f32_from_f16((uint16_t) p1);
+            a1v[j + 1] = bk::f32_from_f16((uint16_t) (p1 >> 16));
+        }
+#pragma unroll
+        for (int kk = 0; kk < kWideKeys / 4; ++kk) {
+            const float4 w = *reinterpret_cast<const float4*>(&sb[kbase + kk][d]);
+            acc0[kk] = fmaf(a0v[0], w.x, acc0[kk]);
+            acc0[kk] = fmaf(a0v[1], w.y, acc0[kk]);
+            acc0[kk] = fmaf(a0v[2], w.z, acc0[kk]);
+            acc0[kk] = fmaf(a0v[3], w.w, acc0[kk]);
+            acc1[kk] = fmaf(a1v[0], w.x, acc1[kk]);
+            acc1[kk] = fmaf(a1v[1], w.y, acc1[kk]);
+            acc1[kk] = fmaf(a1v[2], w.z, acc1[kk]);
+            acc1[kk] = fmaf(a1v[3], w.w, acc1[kk]);
+        }
+    }
+    __syncthreads();   // sb is dead; its storage becomes the [Arow][key] partials below
+    float* part = &sb[0][0];
+#pragma unroll
+    for (int kk = 0; kk < kWideKeys / 4; ++kk) {
+        part[(2 * ag2) * kWideKeys + kbase + kk] = acc0[kk];
+        part[(2 * ag2 + 1) * kWideKeys + kbase + kk] = acc1[kk];
+    }
+    __syncthreads();
+    if (tid < kScoreRowsGfx1030 * 4) {
+        const int tok = tid >> 2, kq = tid & 3;
+        const int r = r0 + tok;
+        if (r < rows) {
+            const int64_t n = (int64_t) pos[r] + 1;
+            if (n > top_k) {
+                const float w0 = qw[(size_t) r * kIdxHeads + 0], w1 = qw[(size_t) r * kIdxHeads + 1];
+                const float w2 = qw[(size_t) r * kIdxHeads + 2], w3 = qw[(size_t) r * kIdxHeads + 3];
+                for (int key = kq; key < kWideKeys; key += 4) {
+                    if (key0 + key < n) {
+                        const float v = w0 * fmaxf(part[(tok * kIdxHeads + 0) * kWideKeys + key], 0.0f) +
+                                        w1 * fmaxf(part[(tok * kIdxHeads + 1) * kWideKeys + key], 0.0f) +
+                                        w2 * fmaxf(part[(tok * kIdxHeads + 2) * kWideKeys + key], 0.0f) +
+                                        w3 * fmaxf(part[(tok * kIdxHeads + 3) * kWideKeys + key], 0.0f);
+                        scores[(size_t) r * ld + key0 + key] = v * sks[key];
+                    }
+                }
+            }
+        }
+    }
+}
+
+#endif
+
 __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const float* __restrict__ qf,
                                                                       const float* __restrict__ qw,
                                                                       const int32_t* __restrict__ pos, int rows, int top_k,
@@ -286,7 +409,19 @@ __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const floa
     idx_scores_wide_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
 
-// Narrow (decode) stage: 4 rows x 64 keys per block, 4 warps (16 keys/warp), 4 blocks/SM occupancy.
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(kScoreWarpsGfx1030 * 32, 2) idx_scores_gfx1030_kernel(const float* __restrict__ qf,
+                                                                                 const float* __restrict__ qw,
+                                                                                 const int32_t* __restrict__ pos, int rows,
+                                                                                 int top_k, const uint8_t* __restrict__ idx,
+                                                                                 int64_t cs, float* __restrict__ scores,
+                                                                                 int64_t ld) {
+    bk::pdl_wait();
+    idx_scores_wide_stage_gfx1030(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
+}
+#endif
+
+// Narrow (decode) stage: 4 rows x 64 keys per block, 4 warps (16 keys/warp).
 constexpr int kDecScoreWarps = 4, kDecScoreRows = 4, kDecScoreKeys = 64, kDecWarpKeys = kDecScoreKeys / kDecScoreWarps;
 __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                         const int32_t* __restrict__ pos, int rows, int top_k,
@@ -359,12 +494,135 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
     }
 }
 
+#if defined(__HIPCC__)
+__device__ void idx_scores_decode_stage_gfx1030(const float* __restrict__ qf, const float* __restrict__ qw,
+                                        const int32_t* __restrict__ pos, int rows, int top_k,
+                                        const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores,
+                                        int64_t ld) {
+    // Same dequantized-LDS form (and accumulation order) as the wide stage, so decode scores stay
+    // bit-identical to the wide path's.
+    const int r0 = blockIdx.y * kDecScoreRows, tid = (int) threadIdx.x;
+    const int64_t key0 = (int64_t) blockIdx.x * kDecScoreKeys;
+    __shared__ int64_t s_n;
+    if (tid == 0) {
+        int64_t n = 0;
+        for (int i = 0; i < kDecScoreRows && r0 + i < rows; ++i) {
+            const int64_t ni = (int64_t) pos[r0 + i] + 1;
+            if (ni > top_k && ni > n) n = ni;
+        }
+        s_n = n;
+    }
+    __shared__ __align__(16) uint16_t sa[kDecScoreRows * kIdxHeads][kIdxDim + 4];
+    __shared__ __align__(16) float sb[kDecScoreKeys][kIdxDim + 4];   // FP32 staging (as the wide stage; 132 stride keeps float4 chunks aligned)
+    __shared__ float sks[kDecScoreKeys];
+    __syncthreads();
+    if (key0 >= s_n) return;
+    for (int i = tid; i < kDecScoreRows * kIdxHeads * (kIdxDim / 4); i += kDecScoreWarps * 32) {
+        const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
+        if (r0 + ar / kIdxHeads < rows) {
+            const float4 v = *reinterpret_cast<const float4*>(qf + ((size_t) r0 * kIdxHeads + ar) * kIdxDim + 4 * c);
+            sa[ar][4 * c] = bk::f16_from_f32(v.x);
+            sa[ar][4 * c + 1] = bk::f16_from_f32(v.y);
+            sa[ar][4 * c + 2] = bk::f16_from_f32(v.z);
+            sa[ar][4 * c + 3] = bk::f16_from_f32(v.w);
+        } else {
+            sa[ar][4 * c] = sa[ar][4 * c + 1] = sa[ar][4 * c + 2] = sa[ar][4 * c + 3] = 0;
+        }
+    }
+    uint32_t kw[kKeyTileLoads<kDecScoreKeys, kDecScoreWarps * 32>];
+    key_tile_load<kDecScoreKeys, kDecScoreWarps * 32>(kw, idx, cs, key0, s_n);
+#pragma unroll
+    for (int it = 0; it < kKeyTileLoads<kDecScoreKeys, kDecScoreWarps * 32>; ++it) {
+        const int i = tid + it * kDecScoreWarps * 32, kk = i / kKeyWords, c = i % kKeyWords;
+        if (i < kDecScoreKeys * kKeyWords) {
+            if (c < kIdxDim / 4) {
+                const uint32_t w = kw[it];
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    sb[kk][4 * c + j] = from_e4m3((uint8_t) (w >> (8 * j)));
+            } else {
+                sks[kk] = __uint_as_float(kw[it]);
+            }
+        }
+    }
+    __syncthreads();
+    // Two A rows x 4 keys per thread: float4 key-tile loads over 4-wide d chunks and packed uint32
+    // A loads (as the wide stage); same per-output accumulation order (d ascending), so decode
+    // scores stay bit-identical to the wide path's.
+    const int ag2 = tid >> 4;                     // Arow pair (2*ag2, 2*ag2+1)
+    const int kbase = (tid & 15) * (kDecScoreKeys / 16);   // this thread's sixteenth of the key tile
+    float acc0[kDecScoreKeys / 16] = {}, acc1[kDecScoreKeys / 16] = {};
+    for (int d = 0; d < kIdxDim; d += 4) {
+        float a0v[4], a1v[4];
+#pragma unroll
+        for (int j = 0; j < 4; j += 2) {
+            const uint32_t p0 = *reinterpret_cast<const uint32_t*>(&sa[2 * ag2][d + j]);
+            const uint32_t p1 = *reinterpret_cast<const uint32_t*>(&sa[2 * ag2 + 1][d + j]);
+            a0v[j] = bk::f32_from_f16((uint16_t) p0);
+            a0v[j + 1] = bk::f32_from_f16((uint16_t) (p0 >> 16));
+            a1v[j] = bk::f32_from_f16((uint16_t) p1);
+            a1v[j + 1] = bk::f32_from_f16((uint16_t) (p1 >> 16));
+        }
+#pragma unroll
+        for (int kk = 0; kk < kDecScoreKeys / 16; ++kk) {
+            const float4 w = *reinterpret_cast<const float4*>(&sb[kbase + kk][d]);
+            acc0[kk] = fmaf(a0v[0], w.x, acc0[kk]);
+            acc0[kk] = fmaf(a0v[1], w.y, acc0[kk]);
+            acc0[kk] = fmaf(a0v[2], w.z, acc0[kk]);
+            acc0[kk] = fmaf(a0v[3], w.w, acc0[kk]);
+            acc1[kk] = fmaf(a1v[0], w.x, acc1[kk]);
+            acc1[kk] = fmaf(a1v[1], w.y, acc1[kk]);
+            acc1[kk] = fmaf(a1v[2], w.z, acc1[kk]);
+            acc1[kk] = fmaf(a1v[3], w.w, acc1[kk]);
+        }
+    }
+    __syncthreads();   // sb is dead; its storage becomes the [Arow][key] partials below
+    float* part = &sb[0][0];
+#pragma unroll
+    for (int kk = 0; kk < kDecScoreKeys / 16; ++kk) {
+        part[(2 * ag2) * kDecScoreKeys + kbase + kk] = acc0[kk];
+        part[(2 * ag2 + 1) * kDecScoreKeys + kbase + kk] = acc1[kk];
+    }
+    __syncthreads();
+    if (tid < kDecScoreRows * 4) {
+        const int tok = tid >> 2, kq = tid & 3;
+        const int r = r0 + tok;
+        if (r < rows) {
+            const int64_t n = (int64_t) pos[r] + 1;
+            if (n > top_k) {
+                const float w0 = qw[(size_t) r * kIdxHeads + 0], w1 = qw[(size_t) r * kIdxHeads + 1];
+                const float w2 = qw[(size_t) r * kIdxHeads + 2], w3 = qw[(size_t) r * kIdxHeads + 3];
+                for (int key = kq; key < kDecScoreKeys; key += 4) {
+                    if (key0 + key < n) {
+                        const float v = w0 * fmaxf(part[(tok * kIdxHeads + 0) * kDecScoreKeys + key], 0.0f) +
+                                        w1 * fmaxf(part[(tok * kIdxHeads + 1) * kDecScoreKeys + key], 0.0f) +
+                                        w2 * fmaxf(part[(tok * kIdxHeads + 2) * kDecScoreKeys + key], 0.0f) +
+                                        w3 * fmaxf(part[(tok * kIdxHeads + 3) * kDecScoreKeys + key], 0.0f);
+                        scores[(size_t) r * ld + key0 + key] = v * sks[key];
+                    }
+                }
+            }
+        }
+    }
+}
+
+#endif
+
 __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kernel(
     const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
     const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
     bk::pdl_wait();
     idx_scores_decode_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
+
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(kDecScoreWarps * 32, 3) idx_scores_decode_gfx1030_kernel(
+    const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
+    const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
+    bk::pdl_wait();
+    idx_scores_decode_stage_gfx1030(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
+}
+#endif
 
 // ---- thin top-k and attention kernel wrappers -------------------------------------------------------------------------
 
@@ -629,6 +887,37 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
     check("idx_prepare");
 }
 
+namespace {
+
+/// True on gfx103x (RDNA2): those targets have no FP8 MMA, so the dequantized-LDS stages above replace the
+/// mma_e4m3 fragment stages there. Cached per device, like native_mmvq_mx.cu's check.
+bool idx_is_gfx103x_device() {
+#if defined(__HIPCC__)
+    static std::atomic<int> known[64];
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (dev < 0 || dev >= 64) return false;
+    int v = known[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        hipDeviceProp_t prop{};
+        v = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+             std::string_view(prop.gcnArchName).rfind("gfx103", 0) == 0)
+                ? 1
+                : -1;
+        if (v < 0) (void) cudaGetLastError();
+        known[dev].store(v, std::memory_order_release);
+    }
+    return v > 0;
+#else
+    return false;
+#endif
+}
+
+}  // namespace
+
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                 int64_t max_keys, float* scores, int64_t ld, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
@@ -638,16 +927,36 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
     if (rows <= 8) {
         const dim3 grid((unsigned) ((max_keys + kDecScoreKeys - 1) / kDecScoreKeys),
                         (unsigned) ((rows + kDecScoreRows - 1) / kDecScoreRows));
-        bk::launch_pdl(idx_scores_decode_kernel, grid, dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
-                       scores, ld);
+        bool launched = false;
+#if defined(__HIPCC__)
+        if (idx_is_gfx103x_device()) {
+            bk::launch_pdl(idx_scores_decode_gfx1030_kernel, grid, dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows,
+                           top_k, c.idx, cs, scores, ld);
+            launched = true;
+        }
+#endif
+        if (!launched)
+            bk::launch_pdl(idx_scores_decode_kernel, grid, dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx,
+                           cs, scores, ld);
     } else {
-        const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys),
-                        (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
-        bk::launch_pdl(idx_scores_kernel, grid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores,
-                       ld);
+#if defined(__HIPCC__)
+        if (idx_is_gfx103x_device()) {
+            const dim3 grid((unsigned) ((max_keys + kWideKeys - 1) / kWideKeys),
+                            (unsigned) ((rows + kScoreRowsGfx1030 - 1) / kScoreRowsGfx1030));
+            bk::launch_pdl(idx_scores_gfx1030_kernel, grid, dim3(kScoreWarpsGfx1030 * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
+                           scores, ld);
+        } else
+#endif
+        {
+            const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys),
+                            (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
+            bk::launch_pdl(idx_scores_kernel, grid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores,
+                           ld);
+        }
     }
     check("idx_scores");
 }
+
 
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {
     if (max_keys < kTopChunkMinKeys) return 0;
