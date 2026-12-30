@@ -108,18 +108,23 @@ void pack_tokens(const model::ModelAdapter& adapter, CommonOptions& o) {
     if (!names.video_pad.empty()) o.video_pad_id = id_of(names.video_pad);
 }
 
-#if defined(BASALT_BACKEND_HIP) && !defined(_WIN32)
-// GPU_MAX_HW_QUEUES is read at the first HIP runtime initialization -- the same call that first reveals the device
-// arch -- so setting it after querying a gfx103 device is too late. On gfx103, set it and re-exec once (the marker
-// stops the second process looping) so the new process reads it during initialization.
+#if defined(BASALT_BACKEND_HIP)
+// GPU_MAX_HW_QUEUES is read at the first HIP runtime initialization - the same call that first reveals the device
+// arch - so setting it after querying a gfx103 device is too late. On Linux gfx103, set it and re-exec once (the
+// marker stops the second process looping) so the new process reads it during initialization.
 void maybe_reexec_with_gfx103_queue_default(int argc, char** argv) {
+    if (basalt::platform::is_windows()) return;
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] != nullptr && (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0)) return;
+    }
     const char* marker = std::getenv("BASALT_HIP_QUEUE_REEXEC");
+    const bool reexeced = marker != nullptr && std::strcmp(marker, "1") == 0;
     const char* queues = std::getenv("GPU_MAX_HW_QUEUES");
     if (queues != nullptr) {
-        if (marker != nullptr && std::strcmp(marker, "1") == 0)
-            basalt::log::info("basalt", "gfx103: defaulting GPU_MAX_HW_QUEUES=1 (set it to override)");
+        if (reexeced) basalt::log::info("basalt", "gfx103: defaulting GPU_MAX_HW_QUEUES=1 (set it to override)");
         return;
     }
+    if (reexeced) return;
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -174,7 +179,7 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
         return 0;
     }
     if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return serve_subcommand(argc, argv);
-#if defined(BASALT_BACKEND_HIP) && !defined(_WIN32)
+#if defined(BASALT_BACKEND_HIP)
     maybe_reexec_with_gfx103_queue_default(argc, argv);
 #endif
     basalt::platform::install_crash_handler();
