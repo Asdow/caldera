@@ -35,6 +35,8 @@ public:
 
     /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.
     bool off_card() const;
+    /// The experts' down matrices are stored in column form (core::ExpertTier::down_by_cols).
+    bool down_by_cols() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
 

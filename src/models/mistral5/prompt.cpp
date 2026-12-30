@@ -205,6 +205,7 @@ cudaError_t PromptPath::alloc_all() {
     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
     eb_.xq_h = w_->proj;
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
+    eb_.down_by_cols = m_.experts()->down_by_cols();
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
@@ -698,6 +699,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     mx::run(up, st);
     mx::Product dn = up;
     dn.relu2_act = nullptr;
+    dn.w_by_cols = b.down_by_cols;
     dn.act_f16 = false;
     dn.blobs = dn_blobs;
     dn.w_rows = LT;

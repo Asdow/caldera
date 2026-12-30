@@ -42,6 +42,9 @@ namespace basalt::core {
 
 /// What a model tells the tier about its routed experts and the flags that size it.
 struct ExpertTierSpec {
+    /// Store every expert's MXFP4 down matrix in column form (kernels/mxfp4_col.hpp) when the active GPU and CPU
+    /// support it (gateless ReLU^2 MXFP4, single GPU, no file-backed experts; see ExpertTier::down_by_cols()).
+    bool down_by_cols = false;
     /// One layer's experts: a blob is [gate | up | down] and the layers' blobs are laid out one expert after another from
     /// `offset` in the experts section.
     struct Layer {
@@ -341,6 +344,8 @@ public:
     /// The pool itself, shared: a second tier opens with ExpertTierSpec::shared_pool set to this and joins it (the
     /// split's two cards run one CPU worker budget).
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
+    /// Whether the experts' down matrices are stored in column form (both in VRAM and RAM).
+    bool down_by_cols() const { return by_cols_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
 
     /// The VRAM slots open now, every layer's.
@@ -603,6 +608,7 @@ private:
     core::policy::PeerBlocks blocks_;             ///< card c holds the second-card homes of layers [lo[c], hi[c])
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
     std::vector<prefill::ShareRates> rates_;    ///< [layer]
+    bool by_cols_ = false;
     std::vector<kernels::cpu::NativeFmt> fmt_;   ///< [layer]
     std::vector<kernels::cpu::NativeFmt> fmt_at_;   ///< v8: [layer * n_expert + expert], empty for a uniform model
     std::shared_ptr<kernels::cpu::ExpertPool> pool_;   // the tier's own, or ExpertTierSpec::shared_pool with a layer split

@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/kernels/mxfp4_col.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
@@ -332,6 +333,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         file_ = std::move(*mf);
         platform::ram_guard_reclaim_view(file_.data(), file_.size());
     }
+    by_cols_ = s_.down_by_cols && peers_.empty() && homes_.file == 0 && !any_per_expert &&
+               kernels::cpu::cpu_avx512_ok() && kernels::mxfp4_down_col_fits(s_.n_embd, s_.n_ff);
+    for (const ExpertTierSpec::Layer& el : s_.layers)
+        by_cols_ = by_cols_ && (!el.blob_bytes || (el.relu2 > 0 && el.gu_type == 39 && el.d_type == 39));
+    if (by_cols_)
+        basalt::log::info(s_.area.c_str(), "experts: MXFP4 down matrices in column layout (zero-column skipping)");
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         // A layer with no expert blob (a model's dense lead layers, which the model itself never looks up) has no
@@ -348,6 +355,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         f.up_softcap = el.up_softcap;
         f.gelu = el.gelu;
         if (el.relu2 > 0) kernels::cpu::native_fmt_gateless(f, el.relu2);
+        f.down_by_cols = by_cols_;
         fmt_.push_back(f);
     }
     // v8: a layer whose experts have types of their own gets one format per expert; a uniform model keeps this empty.
@@ -718,6 +726,11 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             it.file = experts_file;
             it.off = blob_off_at(l, e);
             it.bytes = blob_bytes_at(l, e);
+            if (by_cols_ && it.bytes) {
+                it.conv = core::Conv::TailCols;
+                it.keep = fmt_[(size_t) l].down_off;
+                it.cols = (uint32_t) s_.n_ff;
+            }
             if (ram_idx_[idx] >= 0) {
                 it.host = ram_ptr(l, e);
                 plan.add(it);

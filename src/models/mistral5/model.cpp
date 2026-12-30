@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <iterator>
 
@@ -455,6 +456,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.top_k = g.n_used;
     s.n_embd = g.n_latent;
     s.n_ff = g.n_ff_exp;
+    s.down_by_cols = [] {
+        const char* e = std::getenv("BASALT_MISTRAL5_DOWN_COL");
+        return !(e && e[0] == '0');
+    }();
     for (const ExpertLayer& el : pack_.experts) {
         core::ExpertTierSpec::Layer lay;
         lay.gu_type = el.gu_type;
