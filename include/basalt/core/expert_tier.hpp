@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/expert_cost_policy.hpp"
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/loader.hpp"
@@ -247,6 +248,23 @@ public:
     uint64_t free_floor() const { return free_floor_; }
     /// --diag-tier-frozen: the start's placement holds, so a cache that grows never takes the tier's slots.
     bool frozen() const { return s_.diag_tier_frozen; }
+    /// Cost-based prefill & active-expert residency policy (active only when experts are offloaded and BASALT_EXPERT_COST_POLICY!=0).
+    bool cost_policy_enabled() const { return cost_policy_enabled_; }
+    /// RAII refcounted guard marking that at least one session is currently in prefill window-tail execution.
+    struct PrefillScope {
+        ExpertTier* tier = nullptr;
+        explicit PrefillScope(ExpertTier* t) : tier(t) {
+            if (tier) tier->prefill_active_.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~PrefillScope() {
+            if (tier) tier->prefill_active_.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        PrefillScope(const PrefillScope&) = delete;
+        PrefillScope& operator=(const PrefillScope&) = delete;
+    };
+    bool prefill_active() const { return prefill_active_.load(std::memory_order_acquire) > 0; }
+    core::policy::ExpertCostStats& cost_stats() { return cost_stats_; }
+    const core::policy::ExpertCostStats& cost_stats() const { return cost_stats_; }
     /// A lookup can refill an occupied host slot in place; cached host pointers must be idle first.
     bool refills_ram_in_lookup() const { return reads_.is_open(); }
 
@@ -635,6 +653,9 @@ private:
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_map()
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
     std::vector<uint32_t> usage_freq_;      ///< [layer * n_expert + e] persistent usage prior (empty when unused)
+    bool cost_policy_enabled_ = false;
+    std::atomic<int> prefill_active_{0};
+    core::policy::ExpertCostStats cost_stats_;
 };
 
 // (inline: the models that do not link the tier's other code call it too)
