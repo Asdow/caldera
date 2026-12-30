@@ -42,6 +42,7 @@ struct ExpertBufs {
     void* sort_scr = nullptr;
     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 3, [n_expert + 1]
     void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
+    bool down_by_cols = false;   // expert down matrices in column form (kernels/mxfp4_col.hpp)
     /// The MXFP8 hidden planes shared with the dense MLP and the mixer's projection.
     static size_t hidden_bytes(const Geometry& g, int rows);
 };

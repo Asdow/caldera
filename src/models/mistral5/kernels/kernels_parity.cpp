@@ -17,6 +17,7 @@
 #include "scan_parity.hpp"
 #include "moe_ring_parity.hpp"
 #include "prompt_prefill_bench.hpp"
+#include "down_col_parity.hpp"
 
 #include <cuda_runtime.h>
 
@@ -949,6 +950,7 @@ int main(int argc, char** argv) {
         test_topk_split();
         test_vision();
         test_head_screen();
+        expect(test_down_col(do_bench), "mxfp4_down_col gives the row form's product");
         if (do_bench) {
             decode_bench_detail::run_decode_grouped_bench();
             mma_peak_detail::run_mma_peak_bench();

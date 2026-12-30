@@ -5,6 +5,7 @@
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; MIT, Copyright (c) 2023-2026 The ggml authors, see
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/mxfp4_col.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -4056,6 +4057,15 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
+    if (L.down_by_cols) {
+        if (ACT != Act::Relu2 || !mxfp4_down_col_fits(L.n_embd, L.n_ff)) {
+            basalt::log::error("basalt", "native_expert_grouped: no column-layout down kernel for this layout");
+            std::exit(1);
+        }
+        mxfp4_down_col(grp_ptr, grp_start, n_groups, ent_dst, hq, L.down_off, cap_groups, out, stream);
+        check("native_expert_grouped/down");
+        return;
+    }
     const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
     if (!v1 && !g_old_kernels && L.d_type == 40 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 32 == 0) {

@@ -69,6 +69,8 @@ struct NativeExpertLayout {
     bool gelu = false;
     /// > 0: no gate rows, h = relu(cap * tanh(u / cap))^2. Set via native_expert_gateless().
     float relu2_cap = 0.0f;
+    /// Down matrix stored in column form (mxfp4_col.hpp), gateless ReLU^2 MXFP4 experts only.
+    bool down_by_cols = false;
 };
 /// `swiglu_limit` rides in the layout, so every caller of `native_expert_grouped` (the VRAM cache,
 /// the peer card, the remote tier) applies it without a signature change.

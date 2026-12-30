@@ -86,6 +86,16 @@ int main() {
         p.relu2_rows = 512;
         p.relu2_cap = 16.0f;
         check(w4::w4_wmma_eligible(p, tile), "model-shaped fused ReLU² plus MXFP8");
+        mx::Product col = p;
+        col.w_by_cols = true;
+        check(!w4::w4_wmma_eligible(col, tile), "column layout disallowed with fused ReLU²");
+        col.relu2_act = nullptr;
+        col.relu2_rows = 0;
+        col.relu2_cap = 0.0f;
+        float col_dst = 0.0f;
+        col.dst = &col_dst;
+        col.ld_dst = col.w_rows;
+        check(w4::w4_wmma_eligible(col, tile) == (tile.cols == w4::kGfx12Cols), "column layout gfx12-only WMMA");
         reject([](auto& q) { q.relu2_rows = 0; }, "empty fused destination planes");
         reject([](auto& q) { q.relu2_cap = 0.0f; }, "invalid fused cap");
         reject([](auto& q) { q.relu2_cap = std::numeric_limits<float>::infinity(); }, "non-finite fused cap");

@@ -53,6 +53,7 @@ inline bool wmma_eligible(const Product& p, const WmmaTile& t) {
     return p.dst && p.ld_dst >= p.w_rows && p.ld_dst <= kMaxRows;
 }
 inline bool w4_wmma_eligible(const Product& p, const WmmaTile& t) {
+    if (p.w_by_cols && (p.relu2_act || t.cols != kGfx12Cols)) return false;
     return p.prefer_w4_wmma && p.w_mxfp4 && wmma_eligible(p, t);
 }
 inline bool relu2_mx8_wmma_eligible(const Product& p) {
