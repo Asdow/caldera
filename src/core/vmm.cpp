@@ -9,8 +9,11 @@
 #include "basalt/gpu/runtime.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 
 namespace basalt::core::vmm {
 namespace {
@@ -72,27 +75,13 @@ hipMemAllocationProp device_prop(int dev) {
     return prop;
 }
 
-}  // namespace
-
-bool supported() {
-    if (basalt::platform::is_windows()) {
-        // WDDM HIP drivers can report VMM support while failing or stalling on virtual address
-        // reservation/mapping during KV growth; route callers to flat hipMalloc allocations on Windows.
-        return false;
-    }
-    int sup = 0;
-    if (hipDeviceGetAttribute(&sup, hipDeviceAttributeVirtualMemoryManagementSupported, current_device()) != hipSuccess) {
-        (void) hipGetLastError();
-        return false;
-    }
-    return sup != 0;
+bool vmm_disabled_by_env() {
+    const char* v = std::getenv("BASALT_DISABLE_VMM");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
-uint64_t granularity() {
-    if (basalt::platform::is_windows()) {
-        return 0;
-    }
-    const hipMemAllocationProp prop = device_prop(current_device());
+uint64_t granularity_for(int dev) {
+    const hipMemAllocationProp prop = device_prop(dev);
     size_t g = 0;
     if (hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityRecommended) != hipSuccess || g == 0) {
         (void) hipGetLastError();
@@ -102,6 +91,88 @@ uint64_t granularity() {
     // KV pools and elastic arrays stay at reasonable handle counts while remaining a multiple of g.
     constexpr uint64_t kMinGran = 2ull << 20;
     return g >= kMinGran ? (uint64_t) g : ((kMinGran + (uint64_t) g - 1) / (uint64_t) g) * (uint64_t) g;
+}
+
+std::mutex g_probe_mu;
+std::unordered_map<int, bool> g_probe_ok;
+
+// Some Linux ROCm/amdgpu combinations report VMM support and return hipSuccess from hipMemCreate/hipMemMap/
+// hipMemSetAccess, yet fault with a write-protection page fault on the first GPU write to the mapped VA.
+// Probe one granule once per device and fall back to flat hipMalloc if the write fails.
+bool probe_vmm_write_access(int dev) {
+    std::lock_guard<std::mutex> lk(g_probe_mu);
+    if (const auto it = g_probe_ok.find(dev); it != g_probe_ok.end()) return it->second;
+
+    int sup = 0;
+    if (hipDeviceGetAttribute(&sup, hipDeviceAttributeVirtualMemoryManagementSupported, dev) != hipSuccess || sup == 0) {
+        (void) hipGetLastError();
+        g_probe_ok[dev] = false;
+        return false;
+    }
+    const uint64_t gran = granularity_for(dev);
+    if (gran == 0) {
+        g_probe_ok[dev] = false;
+        return false;
+    }
+
+    void* va = nullptr;
+    hipError_t r = hipMemAddressReserve(&va, (size_t) gran, (size_t) gran, nullptr, 0);
+    if (r != hipSuccess || va == nullptr) {
+        basalt::log::warn("basalt memory", "HIP VMM probe reserve failed on device %d (%s); falling back to flat hipMalloc",
+                          dev, hipGetErrorString(r));
+        (void) hipGetLastError();
+        g_probe_ok[dev] = false;
+        return false;
+    }
+    auto* ptr = static_cast<uint8_t*>(va);
+    track_reserve(ptr, gran);
+
+    const hipMemAllocationProp prop = device_prop(dev);
+    hipMemGenericAllocationHandle_t h{};
+    bool ok = false;
+    r = hipMemCreate(&h, (size_t) gran, &prop, 0);
+    if (r == hipSuccess) {
+        r = hipMemMap(ptr, (size_t) gran, 0, h, 0);
+        if (r == hipSuccess) {
+            r = set_rw_access(ptr, gran, dev);
+            if (r == hipSuccess) {
+                r = hipMemset(ptr, 0, 4096);
+                if (r == hipSuccess) r = hipDeviceSynchronize();
+                ok = (r == hipSuccess);
+            }
+            (void) hipMemUnmap(ptr, (size_t) gran);
+        }
+        (void) hipMemRelease(h);
+    }
+    if (hipMemAddressFree(ptr, (size_t) gran) == hipSuccess) {
+        untrack_reserve(ptr);
+    }
+    if (!ok) {
+        basalt::log::warn("basalt memory", "HIP VMM write probe failed on device %d (%s); falling back to flat hipMalloc",
+                          dev, hipGetErrorString(r));
+        (void) hipGetLastError();
+    }
+    g_probe_ok[dev] = ok;
+    return ok;
+}
+
+}  // namespace
+
+bool supported() {
+    if (basalt::platform::is_windows() || vmm_disabled_by_env()) {
+        // WDDM HIP drivers can report VMM support while failing or stalling on virtual address
+        // reservation/mapping during KV growth; route callers to flat hipMalloc allocations on Windows
+        // or when BASALT_DISABLE_VMM is set.
+        return false;
+    }
+    return probe_vmm_write_access(current_device());
+}
+
+uint64_t granularity() {
+    if (basalt::platform::is_windows() || vmm_disabled_by_env()) {
+        return 0;
+    }
+    return granularity_for(current_device());
 }
 
 uint64_t host_granularity() { return 0; }
