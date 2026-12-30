@@ -1,4 +1,4 @@
-// include/basalt/kernels/mxfp4_col.hpp - column layout for MXFP4 expert down matrices (ported from syntstar/krater).
+// include/basalt/kernels/mxfp4_col.hpp - column layout for MXFP4 expert down matrices.
 // An expert's down matrix [rows][cols] in MXFP4 laid out by columns for activations that are mostly zeros
 // (e.g. squared ReLU leaves roughly one value in six): columns whose activation is zero are skipped.
 // Uses the same byte count as the row layout (17 bytes per 32-value block), grouped into stripes of 128 rows:

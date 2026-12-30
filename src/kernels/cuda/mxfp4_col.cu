@@ -1,5 +1,5 @@
 // src/kernels/cuda/mxfp4_col.cu - column-layout MXFP4 down projection with zero-column skipping (RDNA 3 / RDNA 4).
-// Ported from syntstar/krater and extended to gfx12 (RDNA 4). A block takes one 128-row stripe of a group; each of its
+// A block takes one 128-row stripe of a group; each of its
 // 32 waves takes an even share of the 32-column cells, its lanes the 128 rows (four each). Because the zero-column mask
 // is uniform across a wave, column skipping is scalar with zero lane divergence.
 #include "basalt/kernels/mxfp4_col.hpp"
@@ -12,7 +12,8 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int kRowsK = 768, kColsK = 4096, kCells = kColsK / 32, kWaves = 32;
+constexpr int kRowsK = 768, kWaves = 32;
+[[maybe_unused]] constexpr int kColsK = 4096, kCells = kColsK / 32;
 
 #if defined(__HIP_DEVICE_COMPILE__) && \
     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
@@ -69,12 +70,12 @@ __device__ __forceinline__ void entries(const uint8_t* w, const uint8_t* hq, int
         int sum[NC][4] = {};
 #pragma unroll 1
         while (mask != 0) {
-            const int first = __builtin_ctz(mask);
+            const int first = __ffs(mask) - 1;
             uint32_t x[2][4], code[NC][2] = {};
 #pragma unroll
             for (int k = 0; k < 8; ++k) {   // past the last nonzero column: repeat first with code 0
                 const bool on = mask != 0;
-                const int c = on ? __builtin_ctz(mask) : first;
+                const int c = on ? (__ffs(mask) - 1) : first;
                 mask &= mask - (on ? 1u : 0u);
                 x[k >> 2][k & 3] = cell[32 + 16 * c];
 #pragma unroll
