@@ -9,6 +9,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/spec/draft_ctx.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "models/mistral5/mtp_sidecar.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/prefill_policy.hpp"
 #include "models/mistral5/vision.hpp"
@@ -16,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -98,6 +100,9 @@ public:
     const Geometry& geo() const { return pack_.geo; }
     const std::vector<BlockWeights>& blocks() const { return blocks_; }
     const MtpWeights* mtp() const { return mtp_ ? &mtp_w_ : nullptr; }
+    const MtpSidecarDevice* sidecar() const { return sidecar_.get(); }
+    bool has_drafter() const { return mtp_ || sidecar_ != nullptr; }
+    bool mtp_blend_compatible() const { return mtp_blend_compatible_; }
     const uint16_t* embedding() const { return embd_dev_; }
     const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
     const Mx8& head() const { return head_; }
@@ -169,6 +174,9 @@ private:
     std::vector<BlockWeights> blocks_;
     MtpWeights mtp_w_;
     bool mtp_ = false;
+    std::optional<MtpSidecarFile> sidecar_meta_;
+    std::unique_ptr<MtpSidecarDevice> sidecar_;
+    bool mtp_blend_compatible_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_;
     uint16_t* embd_host_ = nullptr;
@@ -176,6 +184,7 @@ private:
     Mx8 head_;
     Mx8 dhead_;
     int32_t* dmap_ = nullptr;
+    std::vector<int32_t> dmap_host_;
     uint8_t* head_screen_ = nullptr;   // the draft head's 2-bit copy (mx_screen)
     spec::DraftCtx dctx_;              // the subset head's spare rows: after its dbase_ own
     int64_t dbase_ = 0;
@@ -206,6 +215,10 @@ private:
 
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.
 std::string& draft_vocab_file();
+/// --mtp-sidecar FILE (empty: disabled), optional external EAGLE-3 / blended MTP sidecar (.mtp).
+std::string& sidecar_file();
+/// --mtp-blend ALPHA (<0: use sidecar header default; else [0, 1] weight on EAGLE-3 logits).
+float& sidecar_blend();
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
