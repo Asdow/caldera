@@ -1,6 +1,7 @@
 // Mistral 5 adapter: registers the architecture, validates and describes the file from its `mistral5.*` metadata, and
 // loads the pack into a Mistral5Model.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flag_table.hpp"
@@ -76,11 +77,13 @@ public:
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
     bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         const model::FlagRow* row = model::find_flag(name, arch());
-        if (!row || (row->id != model::Flag::kv && row->id != model::Flag::spec)) return false;
+        if (!row || (row->id != model::Flag::kv && row->id != model::Flag::spec && row->id != model::Flag::draft_log)) return false;
         model::FlagValue value;
         if (!model::read_flag(*row, arch(), args, value, code)) return true;
         if (row->id == model::Flag::kv) {
             o.kv = value.text;
+        } else if (row->id == model::Flag::draft_log) {
+            core::diagnostics().draft_log = value.text;
         } else if (value.number < 0) {
             basalt::log::error("basalt mistral5", "--spec needs a nonnegative integer");
             code = 2;

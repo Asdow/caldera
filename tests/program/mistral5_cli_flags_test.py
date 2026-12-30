@@ -14,8 +14,9 @@ def main():
     engine = sys.argv[1]
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "", "ROCR_VISIBLE_DEVICES": ""}
     cases = [
-        (["--kv", "int8", "--spec", "0", "--help"], 0, ""),
+        (["--kv", "int8", "--spec", "0", "--draft-log", "draft.log", "--help"], 0, ""),
         (["--kv", "fp8", "--spec", "4", "--help"], 0, ""),
+        (["--draft-log"], 2, "--draft-log needs a value"),
         (["--kv", "bogus"], 2, "--kv bogus: invalid value"),
         (["--spec", "oops", "--help"], 2, "--spec needs an integer within range"),
         (["--spec", "-1", "--help"], 2, "--spec needs a nonnegative integer"),
@@ -23,7 +24,7 @@ def main():
     failures = []
     result = subprocess.run([engine, "--list-flags"], env=env, capture_output=True, text=True, timeout=10)
     advertised = result.stdout.splitlines()
-    missing = {"--kv", "--spec"} - set(advertised)
+    missing = {"--kv", "--spec", "--draft-log"} - set(advertised)
     if result.returncode != 0 or missing:
         failures.append(f"--list-flags: exit={result.returncode}, missing={sorted(missing)}, stderr={result.stderr[:300]!r}")
     if advertised != sorted(set(advertised)):

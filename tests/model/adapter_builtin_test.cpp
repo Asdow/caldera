@@ -1,6 +1,7 @@
 // tests/model/adapter_builtin_test.cpp - the program's own registration: every adapter the build holds, once each, DeepSeek's
 // load error and shipped profiles, and the flags each model reports as lossy. Linking the models needs the CUDA runtime,
 // so this runs where that is installed; no GPU work. ctest passes the repo's data/profiles as the first argument.
+#include "basalt/core/diag.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/model/adapter.hpp"
@@ -213,6 +214,19 @@ int main(int argc, char** argv) {
         check(rf.think_open == "<ernie:think>" && rf.think_close == "</ernie:think>" &&
                   rf.header.empty() && rf.answer_open.empty(),
               "ernie55 reply_form uses <ernie:think> / </ernie:think>");
+    }
+    if (const model::ModelAdapter* m5 = model::find_adapter("mistral5")) {
+        const std::string saved_log = core::diagnostics().draft_log;
+        core::diagnostics().draft_log.clear();
+        const auto o = m5->make_options();
+        std::vector<std::string> words = {"basalt", "--draft-log", "mistral5-draft.log"};
+        std::vector<char*> argv;
+        for (auto& w : words) argv.push_back(w.data());
+        int i = 1, code = 0;
+        model::FlagArgs args((int) argv.size(), argv.data(), i);
+        check(m5->parse_flag(argv[1], args, *o, code) && code == 0 && core::diagnostics().draft_log == "mistral5-draft.log",
+              "mistral5: --draft-log sets diagnostics().draft_log");
+        core::diagnostics().draft_log = saved_log;
     }
     if (const model::ModelAdapter* k = model::find_adapter("inkling2")) {
         namespace gr = program::grammar;
